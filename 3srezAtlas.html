@@ -718,6 +718,8 @@ void main(){
   function rebuildLutData() {
     lutData.fill(0);
     rebuildPaletteArrays();
+    // Ф4: цвета/видимость материалов изменились — все силуэты устарели
+    clearOnionCaches();
     for (var i = 0; i < MATERIALS.length; i++) {
       var m = MATERIALS[i];
       var c = parseHex(m.color);
@@ -881,6 +883,8 @@ void main(){
   // тёмный. Цвет каждого вокселя берётся из палитры его материала,
   // прозрачность задаёт globalAlpha и падает с расстоянием.
   var onionSkin = { enabled: false, opacity: 0.35, depth: 2 };
+  // Бюджет кэша силуэтов на один вид (поверх — LRU)
+  var ONION_CACHE_BYTES = 32 * 1024 * 1024;
 
   // Индекс среза ограничен осью вида: frontal = Z, sagittal = X, axial = Y
   function onionAxisMax(v) {
@@ -894,6 +898,14 @@ void main(){
   // Циклы индексации — те же, что в getSliceImageData, поэтому силуэт
   // совпадает с пикселями основного среза 1:1.
   function getOnionCanvas(v, sliceIdx, mode) {
+    if (!v.onionCache) v.onionCache = new Map();
+    var key = sliceIdx * 2 + (mode === 'light' ? 0 : 1);
+    var cv = v.onionCache.get(key);
+    if (cv) { // LRU: освежаем порядок использования
+      v.onionCache.delete(key);
+      v.onionCache.set(key, cv);
+      return cv;
+    }
     var img = v.onionImg;
     if (!img || img.width !== v.W_p || img.height !== v.H_p) {
       img = v.onionImg = v.ctx.createImageData(v.W_p, v.H_p);
@@ -939,11 +951,35 @@ void main(){
         }
       }
     }
-    if (!v.onionCv) v.onionCv = document.createElement('canvas');
-    v.onionCv.width = v.W_p;
-    v.onionCv.height = v.H_p;
-    v.onionCv.getContext('2d').putImageData(img, 0, 0);
-    return v.onionCv;
+    cv = document.createElement('canvas');
+    cv.width = v.W_p;
+    cv.height = v.H_p;
+    cv.getContext('2d').putImageData(img, 0, 0);
+    v.onionCache.set(key, cv);
+    // LRU: не держим силуэтов больше байтового бюджета на вид
+    var bytesPer = v.W_p * v.H_p * 4;
+    var maxEntries = Math.max(8, Math.floor(ONION_CACHE_BYTES / bytesPer));
+    while (v.onionCache.size > maxEntries) {
+      v.onionCache.delete(v.onionCache.keys().next().value);
+    }
+    return cv;
+  }
+
+  // Полный сброс (палитра, загрузка проекта, смена разрешения, очистка всего)
+  function clearOnionCaches() {
+    for (var k in views) {
+      var v = views[k];
+      if (v && v.onionCache) v.onionCache.clear();
+    }
+  }
+
+  // Точечный сброс: силуэт среза S устарел, если правки задели его плоскость
+  function invalidateOnionSlices(v, i0, i1) {
+    if (!v.onionCache) return;
+    for (var s = i0; s <= i1; s++) {
+      v.onionCache.delete(s * 2);
+      v.onionCache.delete(s * 2 + 1);
+    }
   }
 
   function drawOnionSkin(v) {
@@ -980,6 +1016,12 @@ void main(){
   }
   function renderDirtyViews() {
     var b = dirtyBox;
+    if (b) {
+      // Ф4: кэш силуэтов — сбрасываем только срезы, чьи плоскости задеты
+      invalidateOnionSlices(views.frontal, b.z0, b.z1);
+      invalidateOnionSlices(views.sagittal, b.x0, b.x1);
+      invalidateOnionSlices(views.axial, b.y0, b.y1);
+    }
     if (viewAffected(views.frontal, b)) renderView(views.frontal);
     if (viewAffected(views.sagittal, b)) renderView(views.sagittal);
     if (viewAffected(views.axial, b)) renderView(views.axial);
@@ -1515,6 +1557,7 @@ void main(){
     gl.bindTexture(gl.TEXTURE_3D, volTex);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RED, gl.UNSIGNED_BYTE, volLabels);
     dirtyBox = null;
+    clearOnionCaches(); // Ф4: содержимое всех срезов изменилось
     renderAllViews();
     invalidate3D();
   }
@@ -2360,6 +2403,7 @@ void main(){
     strokeState.hasPending = false;
     finalizePending = false;
     resetUndoHistory(); // Ф2: объём заменён — старая история недействительна
+    clearOnionCaches(); // Ф4: объём заменён целиком
 
     for (var key in views) {
       var v = views[key];
@@ -2539,6 +2583,7 @@ void main(){
     // GPU целиком: объём и LUT
     gl.bindTexture(gl.TEXTURE_3D, volTex);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RED, gl.UNSIGNED_BYTE, volLabels);
+    clearOnionCaches(); // Ф4: объём заменён целиком
     refreshMaterialList();
     renderAllViews();
     invalidate3D();
