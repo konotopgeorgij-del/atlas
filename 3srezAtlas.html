@@ -331,7 +331,8 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
         <button class="tbtn" id="openAtlas" type="button">Открыть</button>
       </div>
       <input type="file" id="openAtlasFile" accept=".3srez" hidden>
-      <p class="hint">Проект .3srez: материалы, видимость, камера, срезы и объём.</p>
+      <button class="tbtn" id="exportNrrd" type="button" style="margin-top:6px;width:100%">Экспорт NRRD</button>
+      <p class="hint">Проект .3srez — свои файлы. NRRD — для 3D Slicer / ITK-SNAP (метки материалов).</p>
     </div>
 
     <div class="group">
@@ -1870,6 +1871,76 @@ void main(){
       console.error('[.3srez] ошибка открытия', err);
       alert('Не удалось открыть файл: ' + (err && err.message ? err.message : err));
     });
+  });
+
+  /* ---------- Ф3: экспорт NRRD (3D Slicer / ITK-SNAP) ---------- */
+  // K9: конвенция осей зафиксирована и записана в заголовок NRRD.
+  // Индексация вокселей (x, y, z), x — самый быстрый индекс:
+  //   ось 0 (x): от пациентской ПРАВОЙ стороны к ЛЕВОЙ;
+  //   ось 1 (y): от ВЕРХНЕЙ (головной) точки к нижней — y = 0 это верх среза;
+  //   ось 2 (z): от ЗАДНЕЙ (спинной) стороны к ПЕРЕДНЕЙ (лицевой).
+  // Заголовок: space: left-posterior-superior + матрица направлений ниже.
+  // Если в Slicer объём окажется повёрнут — правится только NRRD_DIR.
+  var NRRD_DIR = '(1,0,0) (0,0,-1) (0,-1,0)';
+
+  function nrrdQuoted(s) { return '"' + String(s).replace(/"/g, "'") + '"'; }
+
+  $('exportNrrd').addEventListener('click', function () {
+    if (!volLabels) return;
+    try {
+      var maxId = 0;
+      MATERIALS.forEach(function (m) { if (m.id > maxId) maxId = m.id; });
+      // ITK-SNAP читает labels (имена меток) и colors (RGB 0..1, строка = метка)
+      var namesArr = [nrrdQuoted('фон')];
+      var colorsRows = ['0 0 0'];
+      for (var id = 1; id <= maxId; id++) {
+        var m = matById[id];
+        if (!m) { namesArr.push(nrrdQuoted('материал ' + id)); colorsRows.push('0 0 0'); continue; }
+        namesArr.push(nrrdQuoted(m.name));
+        var c = parseHex(m.color);
+        colorsRows.push((c[0] / 255).toFixed(4) + ' ' + (c[1] / 255).toFixed(4) + ' ' + (c[2] / 255).toFixed(4));
+      }
+      var header =
+        'NRRD0004\n' +
+        '# Экспорт Atlas: метки материалов (ID = id палитры), 0 = пусто\n' +
+        'type: uchar\n' +
+        'dimension: 3\n' +
+        'space: left-posterior-superior\n' +
+        'sizes: ' + VW + ' ' + VH + ' ' + VD + '\n' +
+        'space directions: ' + NRRD_DIR + '\n' +
+        'kinds: domain domain domain\n' +
+        'labels: ' + namesArr.join(' ') + '\n' +
+        'colors:\n' + colorsRows.join('\n') + '\n' +
+        'encoding: gzip\n' +
+        '\n';
+      var headerBytes = new TextEncoder().encode(header);
+      var labelsCopy = volLabels.slice(); // на время асинхронного сжатия
+      gzipAsync(labelsCopy).then(function (gz) {
+        // CompressionStream недоступен — экспорт без сжатия (encoding: raw)
+        var hb = headerBytes, data = labelsCopy;
+        if (!gz) {
+          hb = new TextEncoder().encode(header.replace('encoding: gzip', 'encoding: raw'));
+        } else {
+          data = gz;
+        }
+        return new Blob([hb, data], { type: 'application/octet-stream' });
+      }).then(function (blob) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = '3srez-' + new Date().toISOString().slice(0, 10) + '.nrrd';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+        console.log('[nrrd] экспортирован', a.download, '(N=' + VW + ', оси: ' + NRRD_DIR + ')');
+      }).catch(function (err) {
+        console.error('[nrrd] ошибка экспорта', err);
+        alert('Не удалось экспортировать NRRD: ' + (err && err.message ? err.message : err));
+      });
+    } catch (err) {
+      console.error('[nrrd] ошибка экспорта', err);
+      alert('Не удалось экспортировать NRRD: ' + (err && err.message ? err.message : err));
+    }
   });
 
   /* ---------- Разрешение ---------- */
