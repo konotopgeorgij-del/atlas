@@ -442,27 +442,48 @@ uniform float uDensity;
 uniform float uDim;
 out vec4 outColor;
 
-vec4 vol(vec3 p){
+float volLabel(vec3 p){
   vec3 t = vec3(p.x/(2.0*uH.x)+0.5, 0.5 - p.y/(2.0*uH.y), p.z/(2.0*uH.z)+0.5);
   // Ф1: texelFetch по индексу вокселя — LINEAR смешал бы метки соседей
   ivec3 tc = ivec3(floor(t * uDim));
   tc = clamp(tc, ivec3(0), ivec3(int(uDim) - 1));
-  float lab = texelFetch(uVol, tc, 0).r * 255.0;
-  vec4 m = texelFetch(uLut, ivec2(int(lab + 0.5), 0), 0);
+  return texelFetch(uVol, tc, 0).r * 255.0;
+}
+
+// LUT только по готовой метке (цвет и видимость материала)
+vec4 volMat(float lab){
+  return texelFetch(uLut, ivec2(int(lab + 0.5), 0), 0);
+}
+
+// Оптимизация: пустое пространство стоит один фетч вместо двух —
+// LUT читается только для непустых меток. Картинка идентична прежней.
+float volOcc(vec3 p){
+  float lab = volLabel(p);
+  if (lab < 0.5) return 0.0;
+  return step(0.5, volMat(lab).a);
+}
+
+// Полный цвет поверхности: метка + LUT (только там, где нужен цвет)
+vec4 vol(vec3 p){
+  float lab = volLabel(p);
+  if (lab < 0.5) return vec4(0.0);
+  vec4 m = volMat(lab);
   // RGB = цвет материала, A = воксель занят (метка≠0) и материал видим
-  return vec4(m.rgb, m.a * step(0.5, lab));
+  return vec4(m.rgb, m.a);
 }
 
 vec3 computeNormal(vec3 p){
   // K1: eps в долях вокселя (1/uDim), а не 1.0 мировых единиц:
   // при eps=1.0 выборки уходили за пределы куба и градиент всегда нулевой.
+  // Оптимизация: нормали нужна только занятость — LUT не читается
+  // для пустых соседей (центральные разности по 6 соседям).
   float eps = 1.0 / uDim;
-  float al = vol(p - vec3(eps, 0.0, 0.0)).a;
-  float ar = vol(p + vec3(eps, 0.0, 0.0)).a;
-  float au = vol(p - vec3(0.0, eps, 0.0)).a;
-  float ad = vol(p + vec3(0.0, eps, 0.0)).a;
-  float an = vol(p - vec3(0.0, 0.0, eps)).a;
-  float af = vol(p + vec3(0.0, 0.0, eps)).a;
+  float al = volOcc(p - vec3(eps, 0.0, 0.0));
+  float ar = volOcc(p + vec3(eps, 0.0, 0.0));
+  float au = volOcc(p - vec3(0.0, eps, 0.0));
+  float ad = volOcc(p + vec3(0.0, eps, 0.0));
+  float an = volOcc(p - vec3(0.0, 0.0, eps));
+  float af = volOcc(p + vec3(0.0, 0.0, eps));
   return normalize(vec3(al - ar, au - ad, an - af) + vec3(1e-9));
 }
 
@@ -518,15 +539,14 @@ void surfaceMode(vec2 frag, out vec3 col){
     if(i >= steps) break;
     float t = ts + float(i) * dt;
     vec3 p = ro + rd * t;
-    vec4 c = vol(p);
-    if(c.a > 0.0){ // Ф1: занятость бинарная (метка≠0 и материал видим)
+    // Оптимизация: марш идёт по занятости (1 фетч для пустоты)
+    if(volOcc(p) > 0.0){ // Ф1: занятость бинарная (метка≠0 и материал видим)
       float tlo = t - dt;
       float thi = t;
       for(int b = 0; b < 8; b++){
         float tmid = 0.5 * (tlo + thi);
         vec3 pm = ro + rd * tmid;
-        vec4 cm = vol(pm);
-        if(cm.a > 0.0) thi = tmid; else tlo = tmid;
+        if(volOcc(pm) > 0.0) thi = tmid; else tlo = tmid;
       }
       vec3 surfP = ro + rd * thi;
       vec4 surfC = vol(surfP);
@@ -565,15 +585,19 @@ void fogMode(vec2 frag, out vec3 col){
     if(i >= steps) break;
     float t = tStart + float(i) * dt;
     vec3 p = ro + rd * t;
-    vec4 c = vol(p);
-    if(c.a > 0.0){ // Ф1: плотность тумана = занятость * uDensity
-      float a0 = c.a * uDensity;
-      if(a0 > 1.0) a0 = 1.0;
-      float a = 1.0 - pow(1.0 - a0, dt * uDim);
-      // Ф1: цвет из LUT полный, нормировка K2 не нужна
-      acc += T * a * c.rgb;
-      T *= 1.0 - a;
-      if(T < 0.02) break;
+    // Оптимизация: пустой воксель — один фетч, LUT только для занятых
+    float lab = volLabel(p);
+    if(lab > 0.5){ // Ф1: плотность тумана = занятость * uDensity
+      vec4 c = volMat(lab);
+      if(c.a > 0.0){
+        float a0 = c.a * uDensity;
+        if(a0 > 1.0) a0 = 1.0;
+        float a = 1.0 - pow(1.0 - a0, dt * uDim);
+        // Ф1: цвет из LUT полный, нормировка K2 не нужна
+        acc += T * a * c.rgb;
+        T *= 1.0 - a;
+        if(T < 0.02) break;
+      }
     }
   }
   col = acc + T*col;
