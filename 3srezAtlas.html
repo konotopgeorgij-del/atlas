@@ -686,28 +686,36 @@ void main(){
   MATERIALS.forEach(function (m) { matById[m.id] = m; });
   var activeMaterialId = 1; // рисуем этим материалом (выбор в панели)
 
-  // CPU-лукап метка → RGBA для срезов
-  var palR = new Uint8Array(256), palG = new Uint8Array(256),
-      palB = new Uint8Array(256), palA = new Uint8Array(256);
-  // Ф4: оттенки того же материала для onion skin —
-  // светлый (прошлое) и тёмный (будущее), прозрачность задаёт globalAlpha
-  var palRL = new Uint8Array(256), palGL = new Uint8Array(256), palBL = new Uint8Array(256);
-  var palRD = new Uint8Array(256), palGD = new Uint8Array(256), palBD = new Uint8Array(256);
+  // CPU-палитра метка → упакованный RGBA (запись пикселя одним Uint32).
+  // Оптимизация: ImageData.data навешиваем на Uint32Array-вид — одна запись
+  // вместо четырёх байтовых. Порядок упаковки выбирается по endianness,
+  // чтобы байты в памяти всегда шли r,g,b,a.
+  var PAL_LE = (function () {
+    var u8 = new Uint8Array(4);
+    new Uint32Array(u8.buffer)[0] = 1;
+    return u8[0] === 1;
+  })();
+  function packRGBA(r, g, b, a) {
+    return PAL_LE ? (r | (g << 8) | (b << 16) | (a << 24))
+                  : ((r << 24) | (g << 16) | (b << 8) | a);
+  }
+  // pal32: цвет с альфой visible?255:0; скрытый/пустой = 0 (невидим).
+  // pal32L/pal32D: светлый/тёмный оттенки того же материала для onion skin.
+  var pal32 = new Uint32Array(256), pal32L = new Uint32Array(256), pal32D = new Uint32Array(256);
 
   function rebuildPaletteArrays() {
-    palR.fill(0); palG.fill(0); palB.fill(0); palA.fill(0);
-    palRL.fill(0); palGL.fill(0); palBL.fill(0);
-    palRD.fill(0); palGD.fill(0); palBD.fill(0);
+    pal32.fill(0); pal32L.fill(0); pal32D.fill(0);
     for (var i = 0; i < MATERIALS.length; i++) {
       var m = MATERIALS[i];
       var c = parseHex(m.color);
-      palR[m.id] = c[0]; palG[m.id] = c[1]; palB[m.id] = c[2];
-      palA[m.id] = m.visible ? 255 : 0;
+      var id = m.id;
+      pal32[id] = m.visible ? packRGBA(c[0], c[1], c[2], 255) : 0;
       // светлый: смесь с белым 55%, тёмный: затемнение в 2 раза
-      palRL[m.id] = Math.round(c[0] + (255 - c[0]) * 0.55);
-      palGL[m.id] = Math.round(c[1] + (255 - c[1]) * 0.55);
-      palBL[m.id] = Math.round(c[2] + (255 - c[2]) * 0.55);
-      palRD[m.id] = c[0] >> 1; palGD[m.id] = c[1] >> 1; palBD[m.id] = c[2] >> 1;
+      pal32L[id] = packRGBA(
+        Math.round(c[0] + (255 - c[0]) * 0.55),
+        Math.round(c[1] + (255 - c[1]) * 0.55),
+        Math.round(c[2] + (255 - c[2]) * 0.55), 255);
+      pal32D[id] = packRGBA(c[0] >> 1, c[1] >> 1, c[2] >> 1, 255);
     }
   }
 
@@ -819,59 +827,42 @@ void main(){
   }
 
   /* ---------- Срез → ImageData (Ф1: цвет из палитры по метке) ---------- */
+  // Оптимизация: запись пикселя одним Uint32 из упакованной палитры.
   function getSliceImageData(v) {
     // K4: переиспользуем ImageData вместо создания нового на каждый кадр
     if (!v.img || v.img.width !== v.W_p || v.img.height !== v.H_p) {
       v.img = v.ctx.createImageData(v.W_p, v.H_p);
+      v.img32 = new Uint32Array(v.img.data.buffer);
     }
-    var img = v.img;
-    var data = img.data;
+    var out32 = v.img32;
     var slice = v.slice;
-    var x, y, z, vi, idx, lab, o;
+    var x, y, z, vi, lab, p;
 
     if (v.key === 'frontal') {
       var n = VW * VH;
       var base = slice * n;
-      idx = 0;
+      p = 0;
       for (var i2 = 0; i2 < n; i2++) {
-        lab = volLabels[base + i2];
-        data[idx++] = palR[lab];
-        data[idx++] = palG[lab];
-        data[idx++] = palB[lab];
-        data[idx++] = palA[lab]; // 0 для пустых и скрытых материалов
+        out32[p++] = pal32[volLabels[base + i2]];
       }
     } else if (v.key === 'sagittal') {
-      idx = 0;
+      p = 0;
       for (y = 0; y < VH; y++) {
         for (z = 0; z < VD; z++) {
-          vi = (z * VH + y) * VW + slice;
-          lab = volLabels[vi];
-          o = idx;
-          data[o] = palR[lab];
-          data[o+1] = palG[lab];
-          data[o+2] = palB[lab];
-          data[o+3] = palA[lab];
-          idx += 4;
+          out32[p++] = pal32[volLabels[(z * VH + y) * VW + slice]];
         }
       }
     } else {
-      idx = 0;
+      p = 0;
       for (var pz = 0; pz < VD; pz++) {
         z = VD - 1 - pz;
         var zBase = z * VH + slice;
         for (x = 0; x < VW; x++) {
-          vi = zBase * VW + x;
-          lab = volLabels[vi];
-          o = idx;
-          data[o] = palR[lab];
-          data[o+1] = palG[lab];
-          data[o+2] = palB[lab];
-          data[o+3] = palA[lab];
-          idx += 4;
+          out32[p++] = pal32[volLabels[zBase * VW + x]];
         }
       }
     }
-    return img;
+    return v.img;
   }
   function renderView(v) {
     v.ctx.putImageData(getSliceImageData(v), 0, 0);
@@ -909,45 +900,36 @@ void main(){
     var img = v.onionImg;
     if (!img || img.width !== v.W_p || img.height !== v.H_p) {
       img = v.onionImg = v.ctx.createImageData(v.W_p, v.H_p);
+      v.onionImg32 = new Uint32Array(img.data.buffer);
     }
-    var d = img.data, x, y, z, vi, lab, o;
-    var cR = mode === 'light' ? palRL : palRD;
-    var cG = mode === 'light' ? palGL : palGD;
-    var cB = mode === 'light' ? palBL : palBD;
+    var d32 = v.onionImg32;
+    var px = (mode === 'light') ? pal32L : pal32D;
+    var x, y, z, vi, lab, p;
 
     if (v.key === 'frontal') {
       var n = VW * VH;
       var base = sliceIdx * n;
+      p = 0;
       for (var i2 = 0; i2 < n; i2++) {
-        o = i2 * 4;
         lab = volLabels[base + i2];
-        if (lab && palA[lab]) { d[o] = cR[lab]; d[o+1] = cG[lab]; d[o+2] = cB[lab]; d[o+3] = 255; }
-        else d[o+3] = 0;
+        d32[p++] = pal32[lab] ? px[lab] : 0; // занят и видим ? оттенок : прозрачно
       }
     } else if (v.key === 'sagittal') {
-      var idx = 0;
+      p = 0;
       for (y = 0; y < VH; y++) {
         for (z = 0; z < VD; z++) {
-          vi = (z * VH + y) * VW + sliceIdx;
-          lab = volLabels[vi];
-          o = idx;
-          if (lab && palA[lab]) { d[o] = cR[lab]; d[o+1] = cG[lab]; d[o+2] = cB[lab]; d[o+3] = 255; }
-          else d[o+3] = 0;
-          idx += 4;
+          lab = volLabels[(z * VH + y) * VW + sliceIdx];
+          d32[p++] = pal32[lab] ? px[lab] : 0;
         }
       }
     } else {
-      var idx2 = 0;
+      p = 0;
       for (var pz = 0; pz < VD; pz++) {
         z = VD - 1 - pz;
         var zBase = z * VH + sliceIdx;
         for (x = 0; x < VW; x++) {
-          vi = zBase * VW + x;
-          lab = volLabels[vi];
-          o = idx2;
-          if (lab && palA[lab]) { d[o] = cR[lab]; d[o+1] = cG[lab]; d[o+2] = cB[lab]; d[o+3] = 255; }
-          else d[o+3] = 0;
-          idx2 += 4;
+          lab = volLabels[zBase * VW + x];
+          d32[p++] = pal32[lab] ? px[lab] : 0;
         }
       }
     }
@@ -1008,11 +990,15 @@ void main(){
 
   // K4/Ф1: перерисовываем только срезы, пересекающиеся с грязным боксом.
   // frontal показывает слой Z, sagittal — слой X, axial — слой Y.
+  // Ф4: при включённом onion вид с открытой позицией рядом с боксом
+  // (в пределах ±depth по оси) тоже показывает устаревших соседей —
+  // расширяем интервал на глубину onion.
   function viewAffected(v, b) {
     if (!b) return true;
-    if (v.key === 'frontal') return v.slice >= b.z0 && v.slice <= b.z1;
-    if (v.key === 'sagittal') return v.slice >= b.x0 && v.slice <= b.x1;
-    return v.slice >= b.y0 && v.slice <= b.y1;
+    var d = onionSkin.enabled ? onionSkin.depth : 0;
+    if (v.key === 'frontal') return v.slice >= b.z0 - d && v.slice <= b.z1 + d;
+    if (v.key === 'sagittal') return v.slice >= b.x0 - d && v.slice <= b.x1 + d;
+    return v.slice >= b.y0 - d && v.slice <= b.y1 + d;
   }
   function renderDirtyViews() {
     var b = dirtyBox;
@@ -1448,6 +1434,8 @@ void main(){
       if (!strokeState.drawing) return;
       e.preventDefault();
       var pos = getCanvasPos(v.canvas, e);
+      // координата не изменилась — штамп уже стоит, кадр не нужен
+      if (pos[0] === strokeState.newX && pos[1] === strokeState.newY && strokeState.hasPending) return;
       strokeState.newX = pos[0];
       strokeState.newY = pos[1];
       strokeState.hasPending = true;
@@ -1545,7 +1533,7 @@ void main(){
     // Ф2: очистка среза как undo-запись («после» = нули)
     var after = new Uint8Array(before.length); // нули
     pushUndoEntry({ x0: bx0, y0: by0, z0: bz0, x1: bx1, y1: by1, z1: bz1 }, before, bw, bh, after);
-    renderAllViews();
+    renderDirtyViews(); // бокс уже расширен — остальное не изменилось
     scheduleFrame();
   }
 
