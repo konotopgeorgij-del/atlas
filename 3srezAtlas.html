@@ -238,6 +238,22 @@ body.panel-hidden .panel{display:none}
 .tbtn.primary{background:var(--accent);color:var(--primary-fg);border-color:var(--accent)}
 .tbtn.primary:hover:not(:disabled){background:var(--primary-hover);border-color:var(--primary-hover)}
 
+/* Выпадающие меню (Файл, Разрешение). position:fixed — не режутся overflow панели */
+.menu{
+  position:fixed;z-index:60;padding:6px;
+  display:flex;flex-direction:column;gap:2px;min-width:230px;max-width:310px;
+  border:1px solid var(--line);border-radius:8px;background:var(--panel);
+  box-shadow:0 10px 28px rgba(0,0,0,.35);
+}
+.menu-item{
+  border:0;background:transparent;color:var(--fg);
+  font:500 13px var(--f-ui);text-align:left;padding:8px 10px;border-radius:6px;cursor:pointer;
+}
+.menu-item:hover{background:var(--hover)}
+.menu-sep{height:1px;background:var(--line);margin:4px 2px;flex:none}
+.menu .field{margin:4px 4px 2px}
+.menu .hint{margin:4px 4px}
+
 .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 
@@ -305,6 +321,13 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </button>
     <div class="rail-sep"></div>
     <button class="rail-swatch" id="railMat" type="button" title="Материал"></button>
+    <div class="rail-sep"></div>
+    <button class="rail-btn" id="railFile" type="button" title="Файл">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 1.5h5l3 3v10H4z"/><path d="M9 1.5v3h3"/></svg>
+    </button>
+    <button class="rail-btn" id="railRes" type="button" title="Разрешение">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 5h10M3 11h10"/><circle cx="6" cy="5" r="1.8"/><circle cx="10" cy="11" r="1.8"/></svg>
+    </button>
     <div class="rail-sep"></div>
     <button class="rail-btn" id="railTheme" type="button" title="Тема">
       <svg class="theme-ic-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
@@ -440,37 +463,14 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </div>
 
     <div class="group">
-      <div class="label">Файл</div>
+      <div class="label">Проект</div>
       <div class="grid2">
-        <button class="tbtn" id="saveAtlas" type="button">Сохранить</button>
-        <button class="tbtn" id="openAtlas" type="button">Открыть</button>
+        <button class="tbtn" id="fileMenuBtn" type="button" aria-haspopup="true" aria-expanded="false">Файл ▾</button>
+        <button class="tbtn" id="resMenuBtn" type="button" aria-haspopup="true" aria-expanded="false">Разрешение ▾</button>
       </div>
       <input type="file" id="openAtlasFile" accept=".3srez" hidden>
-      <div class="grid2" style="margin-top:6px">
-        <button class="tbtn" id="exportNrrd" type="button">Экспорт NRRD</button>
-        <button class="tbtn" id="importVol" type="button">Импорт NRRD/NIfTI</button>
-      </div>
       <input type="file" id="importVolFile" accept=".nrrd,.nhdr,.nii,.nii.gz,.gz" hidden>
       <p class="hint">Проект .3srez — свои файлы. NRRD/NIfTI — обмен с 3D Slicer / ITK-SNAP (метки uint8).</p>
-    </div>
-
-    <div class="group">
-      <div class="label">Разрешение</div>
-      <div class="field"><div class="top"><span>Пресет</span></div>
-        <select id="resPreset" aria-label="Пресет разрешения">
-          <option value="">— свой —</option>
-          <option value="mini">Мини · 128 × 128 × 128</option>
-          <option value="standard" selected>Стандарт · 256 × 256 × 256</option>
-          <option value="hd">HD · 384 × 384 × 384</option>
-          <option value="fullhd">Full HD · 512 × 512 × 512</option>
-          <option value="k2">2K · 768 × 768 × 768</option>
-          <option value="k4">4K · 1024 × 1024 × 1024</option>
-        </select>
-      </div>
-      <div class="field"><div class="top"><span>Размер (n × n × n)</span><span id="resNVal">256</span></div>
-        <input type="range" id="resN" min="32" max="1024" step="8" value="256" aria-label="Разрешение куба"></div>
-      <button class="tbtn primary" id="applyRes" type="button">Применить</button>
-      <p class="hint" id="resMemory">~16,0 МБ</p>
     </div>
 
     <div class="group">
@@ -496,6 +496,33 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
       Автосохранение работает: через 3&nbsp;с после изменений всё восстанавливается при открытии.
     </p>
   </aside>
+
+  <!-- Меню вне панели: position:fixed, видны и когда панель скрыта (открытие из мини-рейки) -->
+  <div class="menu" id="fileMenu" hidden role="menu" aria-label="Файл">
+    <button class="menu-item" id="saveAtlas" type="button" role="menuitem">Сохранить проект (.3srez)</button>
+    <button class="menu-item" id="openAtlas" type="button" role="menuitem">Открыть проект…</button>
+    <div class="menu-sep"></div>
+    <button class="menu-item" id="exportNrrd" type="button" role="menuitem">Экспорт NRRD (+цвета)</button>
+    <button class="menu-item" id="importVol" type="button" role="menuitem">Импорт NRRD / NIfTI…</button>
+  </div>
+  <div class="menu" id="resMenu" hidden role="menu" aria-label="Разрешение">
+    <div class="field"><div class="top"><span>Пресет</span></div>
+      <select id="resPreset" aria-label="Пресет разрешения">
+        <option value="">— свой —</option>
+        <option value="mini">Мини · 128 × 128 × 128</option>
+        <option value="standard" selected>Стандарт · 256 × 256 × 256</option>
+        <option value="hd">HD · 384 × 384 × 384</option>
+        <option value="fullhd">Full HD · 512 × 512 × 512</option>
+        <option value="k2">2K · 768 × 768 × 768</option>
+        <option value="k4">4K · 1024 × 1024 × 1024</option>
+      </select>
+    </div>
+    <div class="field"><div class="top"><span>Размер (n × n × n)</span><span id="resNVal">256</span></div>
+      <input type="range" id="resN" min="32" max="1024" step="8" value="256" aria-label="Разрешение куба"></div>
+    <p class="hint" id="resMemory">~16,0 МБ</p>
+    <button class="tbtn primary" id="applyRes" type="button" style="margin:6px 4px 2px">Применить</button>
+    <p class="hint">Смена разрешения очищает объём — спросит подтверждение.</p>
+  </div>
 </div>
 
 <script>
@@ -2012,6 +2039,15 @@ void main(){
   $('railBrush').addEventListener('click', function () { setTool('brush'); });
   $('railEraser').addEventListener('click', function () { setTool('eraser'); });
   $('railMat').addEventListener('click', function () { setPanelHidden(false); });
+  // Рейка: Файл и Разрешение — меню открывается от кнопки рейки, панель не разворачивается
+  $('railFile').addEventListener('click', function (e) {
+    e.stopPropagation();
+    toggleMenu(this, $('fileMenu'));
+  });
+  $('railRes').addEventListener('click', function (e) {
+    e.stopPropagation();
+    toggleMenu(this, $('resMenu'));
+  });
   function updateMiniRail() {
     $('railBrush').classList.toggle('active', tool === 'brush');
     $('railEraser').classList.toggle('active', tool === 'eraser');
@@ -2049,6 +2085,46 @@ void main(){
   $('themeToggle').addEventListener('click', cycleTheme);
   $('railTheme').addEventListener('click', cycleTheme);
   applyTheme(getTheme());
+
+  // ---------- Выпадающие меню (Файл, Разрешение) ----------
+  var openMenu = null, openMenuBtn = null;
+  function closeMenus() {
+    if (openMenu) {
+      openMenu.hidden = true;
+      openMenuBtn.setAttribute('aria-expanded', 'false');
+      openMenu = null; openMenuBtn = null;
+    }
+  }
+  function toggleMenu(btn, menu) {
+    if (openMenu === menu) { closeMenus(); return; }
+    closeMenus();
+    menu.hidden = false;
+    var r = btn.getBoundingClientRect();
+    var left = Math.min(r.left, window.innerWidth - menu.offsetWidth - 12);
+    var top = r.bottom + 6;
+    if (top + menu.offsetHeight > window.innerHeight - 12) {
+      top = Math.max(12, r.top - menu.offsetHeight - 6);
+    }
+    menu.style.left = Math.max(12, left) + 'px';
+    menu.style.top = top + 'px';
+    btn.setAttribute('aria-expanded', 'true');
+    openMenu = menu; openMenuBtn = btn;
+  }
+  $('fileMenuBtn').addEventListener('click', function () { toggleMenu(this, $('fileMenu')); });
+  $('resMenuBtn').addEventListener('click', function () { toggleMenu(this, $('resMenu')); });
+  // Клик по кнопке внутри меню закрывает его (select/slider — нет)
+  [ $('fileMenu'), $('resMenu') ].forEach(function (m) {
+    m.addEventListener('click', function (e) {
+      if (e.target.closest && e.target.closest('button')) closeMenus();
+    });
+  });
+  // Клик мимо — закрыть
+  document.addEventListener('click', function (e) {
+    if (openMenu && !openMenu.contains(e.target) && !openMenuBtn.contains(e.target)) closeMenus();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.code === 'Escape') closeMenus();
+  });
 
   refreshMaterialList();
 
