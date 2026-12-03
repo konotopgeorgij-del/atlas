@@ -57,6 +57,27 @@ body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 var(--f-ui);pa
   min-width:0;
 }
 
+/* П.2: раскладки окон — сетка (по умолчанию), 3D большое, одно окно */
+.vp-tabs{display:none;gap:6px;align-items:center}
+.vp-tab{
+  height:30px;padding:0 12px;border:1px solid var(--line-2);border-radius:6px;
+  background:transparent;color:var(--muted);font:500 12.5px var(--f-ui);cursor:pointer;
+}
+.vp-tab:hover{color:var(--fg)}
+.vp-tab.active{background:var(--accent-dim);color:var(--accent);border-color:var(--accent)}
+.workspace.layout-3d{
+  grid-template-columns:minmax(180px,1fr) minmax(0,2.4fr);
+  grid-template-rows:repeat(3,minmax(0,1fr));
+}
+.workspace.layout-3d #vp-axial{grid-area:1/1/2/2}
+.workspace.layout-3d #vp-sagittal{grid-area:2/1/3/2}
+.workspace.layout-3d #vp-frontal{grid-area:3/1/4/2}
+.workspace.layout-3d #vp-3d{grid-area:1/2/4/3}
+.workspace.layout-single{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+.workspace.layout-single .vp-tabs{display:flex}
+.workspace.layout-single .viewport{display:none}
+.workspace.layout-single .viewport.visible{display:flex;grid-area:2/1/3/2}
+
 .viewport{
   border:1px solid var(--line);
   border-radius:8px;
@@ -328,6 +349,9 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     <button class="rail-btn" id="railRes" type="button" title="Разрешение">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 5h10M3 11h10"/><circle cx="6" cy="5" r="1.8"/><circle cx="10" cy="11" r="1.8"/></svg>
     </button>
+    <button class="rail-btn" id="railLayout" type="button" title="Раскладка окон">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>
+    </button>
     <div class="rail-sep"></div>
     <button class="rail-btn" id="railTheme" type="button" title="Тема">
       <svg class="theme-ic-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
@@ -335,6 +359,12 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </button>
   </div>
   <div class="workspace">
+    <div class="vp-tabs" id="vpTabs" role="tablist" aria-label="Выбор окна">
+      <button type="button" class="vp-tab" data-view="axial">Аксиальный</button>
+      <button type="button" class="vp-tab" data-view="sagittal">Сагиттальный</button>
+      <button type="button" class="vp-tab" data-view="frontal">Фронтальный</button>
+      <button type="button" class="vp-tab" data-view="3d">3D</button>
+    </div>
     <div class="viewport" id="vp-axial">
       <div class="vp-head"><span>Аксиальная</span><span class="vp-info" id="axialInfo">Y=0 / 0</span></div>
       <div class="vp-body" id="axialBody">
@@ -474,6 +504,16 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </div>
 
     <div class="group">
+      <div class="label">Раскладка</div>
+      <div class="seg" id="layoutSeg" role="group" aria-label="Раскладка окон" style="grid-template-columns:repeat(3,1fr)">
+        <button type="button" data-layout="grid" aria-pressed="true">Сетка</button>
+        <button type="button" data-layout="3d" aria-pressed="false">3D</button>
+        <button type="button" data-layout="single" aria-pressed="false">Окно</button>
+      </div>
+      <p class="hint">Перекрестие: <b>двойной клик</b> или <b>правый клик</b> по срезу — остальные плоскости проходят через эту точку объёма.</p>
+    </div>
+
+    <div class="group">
       <div class="label">Вид 3D</div>
       <div class="seg" id="renderSeg" role="group" aria-label="Режим 3D">
         <button type="button" data-mode="0" aria-pressed="true">Поверхность</button>
@@ -522,6 +562,11 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     <p class="hint" id="resMemory">~16,0 МБ</p>
     <button class="tbtn primary" id="applyRes" type="button" style="margin:6px 4px 2px">Применить</button>
     <p class="hint">Смена разрешения очищает объём — спросит подтверждение.</p>
+  </div>
+  <div class="menu" id="layoutMenu" hidden role="menu" aria-label="Раскладка">
+    <button class="menu-item" type="button" data-layout="grid">Сетка — 4 окна</button>
+    <button class="menu-item" type="button" data-layout="3d">3D большое + срезы</button>
+    <button class="menu-item" type="button" data-layout="single">Одно окно</button>
   </div>
 </div>
 
@@ -1564,6 +1609,24 @@ void main(){
     scheduleAutosave(); // Ф3: положение срезов сохраняем
   }
 
+  /* ---------- П.2: перекрестие — три плоскости через одну точку объёма.
+     Двойной или правый клик по срезу: точка (x,y,z) под курсором задаёт
+     срезы двух других плоскостей (как в 3D Slicer). ---------- */
+  function moveCrosshair(v, cx, cy) {
+    var ix = clamp(Math.round(cx), 0, v.W_p - 1);
+    var iy = clamp(Math.round(cy), 0, v.H_p - 1);
+    if (v.key === 'frontal') {
+      setSlice(views.sagittal, ix);   // X
+      setSlice(views.axial, iy);      // Y
+    } else if (v.key === 'sagittal') {
+      setSlice(views.frontal, ix);    // Z (ось канваса X → объём Z)
+      setSlice(views.axial, iy);      // Y
+    } else {
+      setSlice(views.sagittal, ix);   // X
+      setSlice(views.frontal, VD - 1 - iy); // Z (аксиальный рисует Z инвертированно)
+    }
+  }
+
   /* ---------- Рисование мышью (rAF-batched) ---------- */
   var lastActiveView = null;
 
@@ -1637,6 +1700,19 @@ void main(){
   }
 
   for (var kk in views) initViewDrawing(views[kk]);
+  // П.2: перекрестие — двойной или правый клик по срезу
+  for (var kc in views) (function (v) {
+    v.canvas.addEventListener('dblclick', function (e) {
+      e.preventDefault();
+      var p = getCanvasPos(v.canvas, e);
+      moveCrosshair(v, p[0], p[1]);
+    });
+    v.canvas.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      var p = getCanvasPos(v.canvas, e);
+      moveCrosshair(v, p[0], p[1]);
+    });
+  })(views[kc]);
 
   /* ---------- Кнопки и слайдеры слоёв ---------- */
   document.querySelectorAll('.slice-btn').forEach(function (btn) {
@@ -2113,7 +2189,7 @@ void main(){
   $('fileMenuBtn').addEventListener('click', function () { toggleMenu(this, $('fileMenu')); });
   $('resMenuBtn').addEventListener('click', function () { toggleMenu(this, $('resMenu')); });
   // Клик по кнопке внутри меню закрывает его (select/slider — нет)
-  [ $('fileMenu'), $('resMenu') ].forEach(function (m) {
+  [ $('fileMenu'), $('resMenu'), $('layoutMenu') ].forEach(function (m) {
     m.addEventListener('click', function (e) {
       if (e.target.closest && e.target.closest('button')) closeMenus();
     });
@@ -2124,6 +2200,55 @@ void main(){
   });
   document.addEventListener('keydown', function (e) {
     if (e.code === 'Escape') closeMenus();
+  });
+
+  // ---------- П.2: раскладки окон (сетка / 3D большое / одно окно) ----------
+  var LAYOUT_KEY = '3srez.layout', SINGLE_KEY = '3srez.singleView';
+  var layoutMode = 'grid', singleView = 'frontal';
+  var wsEl = document.querySelector('.workspace');
+  function setLayout(mode) {
+    layoutMode = mode;
+    try { localStorage.setItem(LAYOUT_KEY, mode); } catch (err) {}
+    applyLayout();
+  }
+  function showSingleView(key) {
+    singleView = key;
+    try { localStorage.setItem(SINGLE_KEY, key); } catch (err) {}
+    applyLayout();
+  }
+  function applyLayout() {
+    var single = layoutMode === 'single';
+    wsEl.classList.toggle('layout-3d', layoutMode === '3d');
+    wsEl.classList.toggle('layout-single', single);
+    for (var k in views) {
+      var v = views[k];
+      if (!v.vpEl) v.vpEl = v.canvas.closest('.viewport');
+      v.vpEl.classList.toggle('visible', !single || k === singleView);
+    }
+    $('vp-3d').classList.toggle('visible', !single || singleView === '3d');
+    document.querySelectorAll('.vp-tab').forEach(function (t) {
+      t.classList.toggle('active', single && t.dataset.view === singleView);
+    });
+    document.querySelectorAll('#layoutSeg button').forEach(function (b) {
+      b.setAttribute('aria-pressed', String(b.dataset.layout === layoutMode));
+    });
+    resize3D();
+    layoutAll();
+    renderAllViews();
+    invalidate3D();
+  }
+  document.querySelectorAll('#layoutSeg button').forEach(function (b) {
+    b.addEventListener('click', function () { setLayout(b.dataset.layout); });
+  });
+  document.querySelectorAll('#layoutMenu .menu-item[data-layout]').forEach(function (b) {
+    b.addEventListener('click', function () { setLayout(b.dataset.layout); });
+  });
+  document.querySelectorAll('.vp-tab').forEach(function (t) {
+    t.addEventListener('click', function () { showSingleView(t.dataset.view); });
+  });
+  $('railLayout').addEventListener('click', function (e) {
+    e.stopPropagation();
+    toggleMenu(this, $('layoutMenu'));
   });
 
   refreshMaterialList();
@@ -2910,6 +3035,15 @@ void main(){
   resize3D();
   layoutAll();
   invalidate3D();
+
+  // П.2: восстановить сохранённую раскладку окон
+  try {
+    var lm = localStorage.getItem(LAYOUT_KEY);
+    if (lm === '3d' || lm === 'single') layoutMode = lm;
+    var sv = localStorage.getItem(SINGLE_KEY);
+    if (sv && (views[sv] || sv === '3d')) singleView = sv;
+  } catch (err) {}
+  applyLayout();
 
   // Ф3: восстановление автосохранения (после первичной отрисовки,
   // асинхронно — при успехе перекроет пустой объём)
