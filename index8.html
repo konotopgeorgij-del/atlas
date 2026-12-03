@@ -307,12 +307,31 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </div>
 
     <div class="group">
+      <div class="label">История</div>
+      <div class="grid2">
+        <button class="tbtn" id="undoBtn" type="button" disabled title="Ctrl+Z">Отменить</button>
+        <button class="tbtn" id="redoBtn" type="button" disabled title="Ctrl+Y">Вернуть</button>
+      </div>
+      <p class="hint">Штрих целиком: кисть, ластик, очистка среза.</p>
+    </div>
+
+    <div class="group">
       <div class="label">Очистка</div>
       <div class="grid2">
         <button class="tbtn" id="clearSlice" type="button">Очистить срез</button>
         <button class="tbtn" id="clearAll" type="button">Очистить всё</button>
       </div>
       <p class="hint">Срез — тот, что последним получил фокус.</p>
+    </div>
+
+    <div class="group">
+      <div class="label">Файл</div>
+      <div class="grid2">
+        <button class="tbtn" id="saveAtlas" type="button">Сохранить</button>
+        <button class="tbtn" id="openAtlas" type="button">Открыть</button>
+      </div>
+      <input type="file" id="openAtlasFile" accept=".3srez" hidden>
+      <p class="hint">Проект .3srez: материалы, видимость, камера, срезы и объём.</p>
     </div>
 
     <div class="group">
@@ -354,6 +373,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
       Рисуйте на любом из трёх срезов — изменения сразу видны в остальных плоскостях и в 3D.
       Колесо мыши над срезом или стрелки на холсте переключают слой.
       Тяните по 3D-сцене, чтобы вращать; двойной клик возвращает вид.
+      Автосохранение работает: через 3&nbsp;с после изменений всё восстанавливается при открытии.
     </p>
   </aside>
 </div>
@@ -702,6 +722,7 @@ void main(){
       lutData.subarray(id * 4, id * 4 + 4));
     invalidate3D();
     renderAllViews();
+    scheduleAutosave(); // Ф3
   }
 
   /* ---------- Плоскости ---------- */
@@ -870,6 +891,130 @@ void main(){
     }
   }
 
+  /* ---------- Ф2: Undo/redo (только затронутый бокс, не снимок объёма) ---------- */
+  // Запись: { box, w, h, before:Uint8Array, after:Uint8Array|null }
+  // «before» копируется ДО записи вокселей: бокс записи растёт только до
+  // штамповки очередного штампа, поэтому новые области ещё не тронуты штрихом.
+  var undoStack = [];
+  var redoStack = [];
+  var UNDO_LIMIT = 50;
+  var strokeUndo = null; // незакрытая запись текущего штриха
+
+  function copyBoxFromVol(dst, x0, y0, z0, x1, y1, z1, w, h) {
+    var rw = x1 - x0 + 1;
+    for (var z = z0; z <= z1; z++) {
+      for (var y = y0; y <= y1; y++) {
+        var srcBase = (z * VH + y) * VW + x0;
+        var dstOff = ((z - z0) * h + (y - y0)) * w;
+        dst.set(volLabels.subarray(srcBase, srcBase + rw), dstOff);
+      }
+    }
+  }
+
+  function copyBoxIntoVol(src, b, w, h) {
+    var rw = b.x1 - b.x0 + 1;
+    for (var z = b.z0; z <= b.z1; z++) {
+      for (var y = b.y0; y <= b.y1; y++) {
+        var dstBase = (z * VH + y) * VW + b.x0;
+        var srcOff = ((z - b.z0) * h + (y - b.y0)) * w;
+        volLabels.set(src.subarray(srcOff, srcOff + rw), dstBase);
+      }
+    }
+  }
+
+  // Расширяет боксовую запись штриха до покрытия (x0..x1, y0..y1, z0..z1).
+  // Вызывать ДО записи вокселей штампа в volLabels.
+  function growStrokeUndo(x0, y0, z0, x1, y1, z1) {
+    if (!strokeUndo) {
+      var w0 = x1 - x0 + 1, h0 = y1 - y0 + 1;
+      var before0 = new Uint8Array(w0 * h0 * (z1 - z0 + 1));
+      copyBoxFromVol(before0, x0, y0, z0, x1, y1, z1, w0, h0);
+      strokeUndo = { box: { x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1 }, w: w0, h: h0, before: before0, after: null };
+      return;
+    }
+    var b = strokeUndo.box;
+    var nx0 = Math.min(b.x0, x0), ny0 = Math.min(b.y0, y0), nz0 = Math.min(b.z0, z0);
+    var nx1 = Math.max(b.x1, x1), ny1 = Math.max(b.y1, y1), nz1 = Math.max(b.z1, z1);
+    if (nx0 === b.x0 && ny0 === b.y0 && nz0 === b.z0 && nx1 === b.x1 && ny1 === b.y1 && nz1 === b.z1) return;
+    var w = nx1 - nx0 + 1, h = ny1 - ny0 + 1;
+    var before = new Uint8Array(w * h * (nz1 - nz0 + 1));
+    copyBoxFromVol(before, nx0, ny0, nz0, nx1, ny1, nz1, w, h); // новые области ещё не тронуты
+    // поверх — сохранённое «до» из старого бокса записи
+    mergeOldBefore(before, b, strokeUndo.before, nx0, ny0, nz0, w, h);
+    strokeUndo.box = { x0: nx0, y0: ny0, z0: nz0, x1: nx1, y1: ny1, z1: nz1 };
+    strokeUndo.w = w; strokeUndo.h = h;
+    strokeUndo.before = before;
+  }
+
+  // Вшивает старый before (бокс ob) в новый массив before (бокс nb с размерами w×h)
+  function mergeOldBefore(before, ob, oldBefore, nx0, ny0, nz0, w, h) {
+    var rw = ob.x1 - ob.x0 + 1;
+    for (var z = ob.z0; z <= ob.z1; z++) {
+      for (var y = ob.y0; y <= ob.y1; y++) {
+        var srcOff = ((z - ob.z0) * strokeUndo.h + (y - ob.y0)) * strokeUndo.w;
+        var dstOff = ((z - nz0) * h + (y - ny0)) * w + (ob.x0 - nx0);
+        before.set(oldBefore.subarray(srcOff, srcOff + rw), dstOff);
+      }
+    }
+  }
+
+  // Фиксация штриха: снимаем «после» и кладём запись в undoStack
+  function finalizeStrokeUndo() {
+    if (!strokeUndo) return;
+    var e = strokeUndo;
+    strokeUndo = null;
+    var after = new Uint8Array(e.before.length);
+    copyBoxFromVol(after, e.box.x0, e.box.y0, e.box.z0, e.box.x1, e.box.y1, e.box.z1, e.w, e.h);
+    // Штрих без фактических изменений не сохраняем
+    var changed = false;
+    for (var i = 0; i < after.length; i++) {
+      if (after[i] !== e.before[i]) { changed = true; break; }
+    }
+    if (!changed) { updateUndoButtons(); return; }
+    e.after = after;
+    undoStack.push(e);
+    if (undoStack.length > UNDO_LIMIT) undoStack.shift();
+    redoStack.length = 0;
+    updateUndoButtons();
+  }
+
+  function resetUndoHistory() {
+    undoStack.length = 0;
+    redoStack.length = 0;
+    strokeUndo = null;
+    updateUndoButtons();
+  }
+
+  function applyUndoEntry(e, data, toRedo, fromRedo) {
+    copyBoxIntoVol(data, e.box, e.w, e.h);
+    expandDirty(e.box.x0, e.box.y0, e.box.z0, e.box.x1, e.box.y1, e.box.z1);
+    renderDirtyViews();
+    scheduleFrame(); // грязный бокс уйдёт в GPU в tickFrame
+    if (toRedo) toRedo.push(e);
+    if (fromRedo) fromRedo.pop();
+    updateUndoButtons();
+  }
+
+  function undo() {
+    if (!undoStack.length) return;
+    var e = undoStack[undoStack.length - 1];
+    applyUndoEntry(e, e.before, redoStack, undoStack);
+  }
+
+  function redo() {
+    if (!redoStack.length) return;
+    var e = redoStack[redoStack.length - 1];
+    applyUndoEntry(e, e.after, undoStack, redoStack);
+  }
+
+  // Прямая запись в историю (для «Очистить срез» и т.п.)
+  function pushUndoEntry(box, before, w, h, after) {
+    undoStack.push({ box: box, w: w, h: h, before: before, after: after });
+    if (undoStack.length > UNDO_LIMIT) undoStack.shift();
+    redoStack.length = 0;
+    updateUndoButtons();
+  }
+
   /* ---------- Штамп объёмной кисти (только внутри bbox) ---------- */
   function stampBrush(v, cx, cy) {
     var W = brushWidth;
@@ -905,6 +1050,9 @@ void main(){
     zMin = Math.max(0, zMin); zMax = Math.min(VD - 1, zMax);
 
     if (xMin > xMax || yMin > yMax || zMin > zMax) return 0;
+
+    // Ф2: расширяем undo-запись штриха ДО записи вокселей
+    growStrokeUndo(xMin, yMin, zMin, xMax, yMax, zMax);
 
     var painted = 0;
     for (var z = zMin; z <= zMax; z++) {
@@ -1039,6 +1187,9 @@ void main(){
   // поэтому остальные два среза не обновлялись. Флаг заставляет tickFrame
   // перерисовать все срезы после первого штампа.
   var needViewsRefresh = false;
+  // Ф2: штрих закончился, но остался отложенный сегмент — финализировать
+  // undo-запись в tickFrame после его дорисовки
+  var finalizePending = false;
 
   function scheduleFrame() {
     if (!frameRaf) frameRaf = requestAnimationFrame(tickFrame);
@@ -1057,6 +1208,12 @@ void main(){
       strokeState.hasPending = false;
     }
 
+    // Ф2: штрих завершён вместе с отложенным сегментом — фиксируем undo-запись
+    if (finalizePending && !strokeState.drawing && !strokeState.hasPending) {
+      finalizePending = false;
+      finalizeStrokeUndo();
+    }
+
     if (voxelsPainted > 0 || needViewsRefresh) {
       renderDirtyViews(); // K4: только срезы, затронутые грязным боксом
       needViewsRefresh = false;
@@ -1068,6 +1225,9 @@ void main(){
       uploadMs = performance.now() - tu0;
       invalidate3D();
     }
+
+    // Ф3: изменения ушли в GPU — планируем автосохранение
+    if (uploadedBytes > 0) scheduleAutosave();
 
     if (voxelsPainted > 0 || uploadedBytes > 0) {
       var msg = 'vox: ' + voxelsPainted + ' stamp: ' + stampMs.toFixed(1) + 'ms upload: ' + uploadMs.toFixed(1) + 'ms (' + (uploadedBytes/(1024*1024)).toFixed(1) + 'MB)';
@@ -1096,6 +1256,7 @@ void main(){
     var slider = $('slice-' + v.key);
     if (slider) { slider.value = newSlice; paintRange(slider); }
     renderView(v);
+    scheduleAutosave(); // Ф3: положение срезов сохраняем
   }
 
   /* ---------- Рисование мышью (rAF-batched) ---------- */
@@ -1137,6 +1298,10 @@ void main(){
       if (!strokeState.drawing) return;
       strokeState.drawing = false;
       try { v.canvas.releasePointerCapture(e.pointerId); } catch (err) {}
+      // Ф2: закрываем undo-запись штриха. Если остался отложенный сегмент —
+      // финализируем в tickFrame ПОСЛЕ его дорисовки (см. finalizePending)
+      if (strokeState.hasPending) finalizePending = true;
+      else finalizeStrokeUndo();
       if (strokeState.hasPending || dirtyBox) scheduleFrame();
     }
     v.canvas.addEventListener('pointerup', endStroke);
@@ -1188,6 +1353,15 @@ void main(){
   /* ---------- Очистка ---------- */
   function clearSliceView(v) {
     var slice = v.slice;
+    // Ф2: бокс очищаемого среза и снимок «до» — очистка отменяемая
+    var bx0, by0, bz0, bx1, by1, bz1;
+    if (v.key === 'frontal')      { bx0 = 0; by0 = 0; bz0 = slice; bx1 = VW - 1; by1 = VH - 1; bz1 = slice; }
+    else if (v.key === 'sagittal'){ bx0 = slice; by0 = 0; bz0 = 0; bx1 = slice; by1 = VH - 1; bz1 = VD - 1; }
+    else                          { bx0 = 0; by0 = slice; bz0 = 0; bx1 = VW - 1; by1 = slice; bz1 = VD - 1; }
+    var bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+    var before = new Uint8Array(bw * bh * (bz1 - bz0 + 1));
+    copyBoxFromVol(before, bx0, by0, bz0, bx1, by1, bz1, bw, bh);
+
     if (v.key === 'frontal') {
       var n = VW * VH;
       var base = slice * n;
@@ -1208,6 +1382,9 @@ void main(){
       }
       expandDirty(0, slice, 0, VW - 1, slice, VD - 1);
     }
+    // Ф2: очистка среза как undo-запись («после» = нули)
+    var after = new Uint8Array(before.length); // нули
+    pushUndoEntry({ x0: bx0, y0: by0, z0: bz0, x1: bx1, y1: by1, z1: bz1 }, before, bw, bh, after);
     renderAllViews();
     scheduleFrame();
   }
@@ -1215,6 +1392,8 @@ void main(){
   function clearAll() {
     volLabels.fill(0);
     anyData = false;
+    // Ф2: вся история ссылается на старое содержимое — сбрасываем
+    resetUndoHistory();
     gl.bindTexture(gl.TEXTURE_3D, volTex);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RED, gl.UNSIGNED_BYTE, volLabels);
     dirtyBox = null;
@@ -1299,7 +1478,7 @@ void main(){
       if (k >= 1) camTween = null;
       dirty3D = true; live = true;
     }
-    if (dirty3D) { render3D(); dirty3D = false; }
+    if (dirty3D) { render3D(); dirty3D = false; scheduleAutosave(); } // Ф3: камера/вид тоже сохраняем
     if (live) raf3D = requestAnimationFrame(tick3D);
   }
 
@@ -1393,14 +1572,30 @@ void main(){
   });
 
   /* ---------- Панель: инструмент ---------- */
-  document.querySelectorAll('#toolSeg button').forEach(function (b) {
-    b.addEventListener('click', function () {
-      tool = b.dataset.tool;
-      document.querySelectorAll('#toolSeg button').forEach(function (x) {
-        x.setAttribute('aria-pressed', String(x === b));
-      });
+  function setTool(t) {
+    tool = t;
+    document.querySelectorAll('#toolSeg button').forEach(function (x) {
+      x.setAttribute('aria-pressed', String(x.dataset.tool === t));
     });
+  }
+  document.querySelectorAll('#toolSeg button').forEach(function (b) {
+    b.addEventListener('click', function () { setTool(b.dataset.tool); });
   });
+
+  // Ф2: изменение размера кисти с клавиатуры ([ / ])
+  function changeBrushSize(d) {
+    brushWidth = clamp(brushWidth + d, 1, 32);
+    $('brushW').value = brushWidth;
+    $('brushWVal').textContent = brushWidth;
+    paintRange($('brushW'));
+    if (brushLinked) {
+      brushDepth = brushWidth;
+      $('brushD').value = brushDepth;
+      $('brushDVal').textContent = brushDepth;
+      paintRange($('brushD'));
+    }
+    updateBrushWarn();
+  }
 
   /* ---------- Ф1: список материалов ---------- */
   var matList = $('matList');
@@ -1413,6 +1608,7 @@ void main(){
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, lutData);
     invalidate3D();
     renderAllViews();
+    scheduleAutosave(); // Ф3
   }
 
   // Solo: виден только выбранный материал (Alt+клик по галочке)
@@ -1478,13 +1674,36 @@ void main(){
 
   /* Ф1: горячие клавиши 1–9 и 0 — выбор активного материала
      (1–9 → материалы 1–9, 0 → материал 10 «Орган») */
+  /* Ф2: Ctrl+Z/Y — undo/redo, B/E — кисть/ластик, [ / ] — размер кисти,
+     1–9/0 — материалы. Везде e.code (физическая клавиша) — работает
+     на любой раскладке: на русской Ctrl+Z даёт e.key='я', а e.code='KeyZ' */
   document.addEventListener('keydown', function (e) {
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
     var tag = (e.target && e.target.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+    // поля ввода текста не перехватываем; range/checkbox — можно
+    var typing = (tag === 'input' && e.target.type !== 'range' && e.target.type !== 'checkbox') ||
+                 tag === 'select' || tag === 'textarea';
+    if (typing) return;
+
+    var code = e.code;
+
+    // Ф2: отмена/возврат
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      if (code === 'KeyZ' && !e.shiftKey) { e.preventDefault(); undo(); return; }
+      if (code === 'KeyY' || (code === 'KeyZ' && e.shiftKey)) { e.preventDefault(); redo(); return; }
+      return; // прочие сочетания не перехватываем
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+
+    // Ф2: инструменты и размер кисти
+    if (code === 'KeyB') { setTool('brush'); return; }
+    if (code === 'KeyE') { setTool('eraser'); return; }
+    if (code === 'BracketLeft') { changeBrushSize(-1); return; }
+    if (code === 'BracketRight') { changeBrushSize(1); return; }
+
+    // Ф1: материалы
     var id = 0;
-    if (e.key >= '1' && e.key <= '9') id = +e.key;
-    else if (e.key === '0') id = 10;
+    if (code >= 'Digit1' && code <= 'Digit9') id = +code.slice(5);
+    else if (code === 'Digit0') id = 10;
     if (id >= 1 && matById[id]) {
       activeMaterialId = id;
       refreshMaterialList();
@@ -1581,6 +1800,78 @@ void main(){
     clearAll();
   });
 
+  /* ---------- Ф2: кнопки и состояние undo/redo ---------- */
+  var undoBtn = $('undoBtn'), redoBtn = $('redoBtn');
+  undoBtn.addEventListener('click', undo);
+  redoBtn.addEventListener('click', redo);
+  function updateUndoButtons() {
+    undoBtn.disabled = (undoStack.length === 0);
+    redoBtn.disabled = (redoStack.length === 0);
+  }
+
+  /* ---------- Ф3: файл проекта .3srez ---------- */
+  // Формат: [8 байт '3SREZV1\0'][4 байта длина JSON (uint32 LE)][JSON][gzip-метки | сырые метки]
+  var PROJ_MAGIC = new TextEncoder().encode('3SREZV1\u0000');
+
+  $('saveAtlas').addEventListener('click', function () {
+    if (!volLabels) return;
+    var meta = buildProjectMeta();
+    var labelsCopy = volLabels.slice();
+    gzipAsync(labelsCopy).then(function (gz) {
+      meta.compressed = !!gz;
+      var jsonBytes = new TextEncoder().encode(JSON.stringify(meta));
+      var header = new ArrayBuffer(8 + 4);
+      new Uint8Array(header).set(PROJ_MAGIC, 0);
+      new DataView(header).setUint32(8, jsonBytes.length, true);
+      var parts = [header, jsonBytes, gz ? gz : labelsCopy];
+      return new Blob(parts, { type: 'application/octet-stream' });
+    }).then(function (blob) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = '3srez-' + new Date().toISOString().slice(0, 10) + '.3srez';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+      console.log('[.3srez] сохранён', a.download);
+    }).catch(function (err) {
+      console.error('[.3srez] ошибка сохранения', err);
+      alert('Не удалось сохранить файл: ' + (err && err.message ? err.message : err));
+    });
+  });
+
+  $('openAtlas').addEventListener('click', function () {
+    $('openAtlasFile').click();
+  });
+  $('openAtlasFile').addEventListener('change', function () {
+    var file = this.files && this.files[0];
+    this.value = '';
+    if (!file) return;
+    if (anyData && !confirm('Открыть проект «' + file.name + '»? Текущий объём будет заменён.')) return;
+    file.arrayBuffer().then(function (buf) {
+      var u8 = new Uint8Array(buf);
+      if (u8.length < 12) throw new Error('файл слишком мал');
+      for (var i = 0; i < 8; i++) {
+        if (u8[i] !== PROJ_MAGIC[i]) throw new Error('это не файл проекта .3srez');
+      }
+      var jsonLen = u8[8] | (u8[9] << 8) | (u8[10] << 16) | (u8[11] << 24);
+      if (jsonLen <= 0 || 12 + jsonLen > u8.length) throw new Error('повреждённый заголовок');
+      var meta = JSON.parse(new TextDecoder().decode(u8.subarray(12, 12 + jsonLen)));
+      var labelsPart = u8.subarray(12 + jsonLen);
+      if (!labelsPart.length) throw new Error('в файле нет данных объёма');
+      var dataP = (meta.compressed !== false) ? gunzipAsync(labelsPart) : Promise.resolve(labelsPart);
+      return Promise.resolve(dataP).then(function (labels) {
+        if (!labels) throw new Error('не удалось распаковать метки (нет DecompressionStream)');
+        if (!applyProject(meta, labels)) throw new Error('недопустимый размер сетки или данных');
+        console.log('[.3srez] открыт', file.name, '(N=' + meta.N + ')');
+        scheduleAutosave(); // открытый проект становится текущим автосохранением
+      });
+    }).catch(function (err) {
+      console.error('[.3srez] ошибка открытия', err);
+      alert('Не удалось открыть файл: ' + (err && err.message ? err.message : err));
+    });
+  });
+
   /* ---------- Разрешение ---------- */
   function fmtMB(bytes) {
     return '~' + (bytes / (1024 * 1024)).toFixed(1).replace('.', ',') + ' МБ';
@@ -1642,6 +1933,8 @@ void main(){
     dirtyBox = null;
     strokeState.drawing = false;
     strokeState.hasPending = false;
+    finalizePending = false;
+    resetUndoHistory(); // Ф2: объём заменён — старая история недействительна
 
     for (var key in views) {
       var v = views[key];
@@ -1657,6 +1950,188 @@ void main(){
     invalidate3D();
   }
   $('applyRes').addEventListener('click', applyResolution);
+
+  /* ---------- Ф3: автосохранение в IndexedDB (gzip) ---------- */
+  var idbPromise = null;
+  var autosaveTimer = 0;
+  var AUTOSAVE_DELAY = 3000; // мс тишины после последнего изменения
+
+  function openDB() {
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise(function (resolve, reject) {
+      var req = indexedDB.open('atlas', 1);
+      req.onupgradeneeded = function () {
+        req.result.createObjectStore('project');
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error); };
+    });
+    return idbPromise;
+  }
+  function idbPut(record) {
+    return openDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('project', 'readwrite');
+        tx.objectStore('project').put(record, 'current');
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+  function idbGet() {
+    return openDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('project', 'readonly');
+        var rq = tx.objectStore('project').get('current');
+        rq.onsuccess = function () { resolve(rq.result || null); };
+        rq.onerror = function () { reject(rq.error); };
+      });
+    });
+  }
+
+  // gzip через CompressionStream; при отсутствии API — без сжатия (null)
+  function gzipAsync(u8) {
+    if (typeof CompressionStream === 'undefined') return Promise.resolve(null);
+    try {
+      var stream = new Blob([u8]).stream().pipeThrough(new CompressionStream('gzip'));
+      return new Response(stream).arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+    } catch (e) { return Promise.resolve(null); }
+  }
+  function gunzipAsync(u8) {
+    if (typeof DecompressionStream === 'undefined') return Promise.resolve(null);
+    try {
+      var stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return new Response(stream).arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+    } catch (e) { return Promise.resolve(null); }
+  }
+
+  function scheduleAutosave() {
+    if (autosaveTimer) clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(runAutosave, AUTOSAVE_DELAY);
+  }
+
+  // Общие метаданные проекта (автосохранение и файл .3srez)
+  function buildProjectMeta() {
+    return {
+      version: 1,
+      N: VW,
+      savedAt: new Date().toISOString(),
+      materials: MATERIALS.map(function (m) {
+        return { id: m.id, name: m.name, color: m.color, visible: m.visible };
+      }),
+      camera: { yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, roll: cam.roll, fov: cam.fov },
+      slices: { frontal: views.frontal.slice, sagittal: views.sagittal.slice, axial: views.axial.slice },
+      activeMaterialId: activeMaterialId,
+      anyData: anyData
+    };
+  }
+
+  function runAutosave() {
+    autosaveTimer = 0;
+    if (!volLabels) return;
+    var meta = buildProjectMeta();
+    var labelsCopy = volLabels.slice(); // на время асинхронного сжатия
+    gzipAsync(labelsCopy).then(function (gz) {
+      var record = { meta: meta };
+      if (gz) record.labelsGz = gz; else record.labelsRaw = labelsCopy;
+      return idbPut(record);
+    }).then(function () {
+      console.log('[autosave] сохранено ' + meta.savedAt + ' (N=' + meta.N + ')');
+    }).catch(function (err) {
+      console.error('[autosave] ошибка сохранения', err);
+    });
+  }
+
+  function applySavedMeta(m) {
+    (m.materials || []).forEach(function (s) {
+      var t = matById[s.id];
+      if (!t) return;
+      if (typeof s.name === 'string') t.name = s.name;
+      if (typeof s.color === 'string') t.color = s.color;
+      t.visible = !!s.visible;
+    });
+    rebuildLutData();
+    // Ф3: LUT нужно залить и в GPU — иначе видимость материалов на срезах
+    // (CPU-палитра) и в 3D (GPU-текстура) расходится
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, lutTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, lutData);
+    if (m.camera) {
+      cam.yaw = m.camera.yaw; cam.pitch = m.camera.pitch; cam.zoom = m.camera.zoom;
+      cam.roll = m.camera.roll; cam.fov = m.camera.fov;
+      camTween = null;
+    }
+    if (m.slices) {
+      if (views.frontal) setSlice(views.frontal, m.slices.frontal);
+      if (views.sagittal) setSlice(views.sagittal, m.slices.sagittal);
+      if (views.axial) setSlice(views.axial, m.slices.axial);
+    }
+    if (m.activeMaterialId && matById[m.activeMaterialId]) activeMaterialId = m.activeMaterialId;
+    anyData = !!m.anyData;
+  }
+
+  // Применение проекта (автосохранение и файл .3srez): сетка, метки, палитра,
+  // видимость, камера, срезы. Возвращает false при недопустимых данных.
+  function applyProject(m, labels) {
+    if (!m || !labels || !m.N) return false;
+    // другая сетка: аллоцируем под сохранённую, если она допустима
+    if (m.N !== VW) {
+      if (m.N > MAX_RES || m.N < 32) return false;
+      VW = VH = VD = m.N;
+      allocVolume();
+      for (var key in views) {
+        views[key].slice = Math.floor(VD / 2);
+        setupViewDimensions(views[key]);
+      }
+      $('volInfo').textContent = VW + ' × ' + VH + ' × ' + VD;
+      elN.value = VW;
+      $('resNVal').textContent = VW;
+      paintRange(elN);
+      updateResMemory();
+      // селектор пресета должен соответствовать применённому N
+      var presetByN = '';
+      for (var pk in RES_PRESETS) {
+        if (RES_PRESETS[pk].N === VW) { presetByN = pk; break; }
+      }
+      $('resPreset').value = presetByN;
+    }
+    if (labels.length !== VW * VH * VD) return false;
+    volLabels.set(labels);
+    applySavedMeta(m);
+    // GPU целиком: объём и LUT
+    gl.bindTexture(gl.TEXTURE_3D, volTex);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RED, gl.UNSIGNED_BYTE, volLabels);
+    refreshMaterialList();
+    renderAllViews();
+    invalidate3D();
+    resetUndoHistory(); // история ссылалась на прежнее содержимое
+    return true;
+  }
+
+  function restoreAutosave() {
+    return idbGet().then(function (rec) {
+      if (!rec || !rec.meta || !rec.meta.N) return false;
+      var m = rec.meta;
+      var dataP = rec.labelsGz ? gunzipAsync(rec.labelsGz) : Promise.resolve(rec.labelsRaw || null);
+      return Promise.resolve(dataP).then(function (labels) {
+        if (!labels) return false;
+        var ok = applyProject(m, labels);
+        if (ok) console.log('[autosave] восстановлено ' + m.savedAt + ' (N=' + m.N + ')');
+        return ok;
+      });
+    }).catch(function (err) {
+      console.error('[autosave] восстановление не удалось', err);
+      return false;
+    });
+  }
+
+  // попытка досохранить при закрытии, если таймер ещё тикает (best effort)
+  window.addEventListener('beforeunload', function () {
+    if (autosaveTimer) {
+      clearTimeout(autosaveTimer);
+      runAutosave();
+    }
+  });
 
   /* ---------- Старт ---------- */
   try {
@@ -1686,6 +2161,10 @@ void main(){
   resize3D();
   layoutAll();
   invalidate3D();
+
+  // Ф3: восстановление автосохранения (после первичной отрисовки,
+  // асинхронно — при успехе перекроет пустой объём)
+  restoreAutosave();
 
 })();
 </script>
