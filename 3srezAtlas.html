@@ -307,6 +307,18 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </div>
 
     <div class="group">
+      <div class="label">Onion skin (соседние срезы)</div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+        <input type="checkbox" id="onionOn"> Показывать соседние срезы
+      </label>
+      <div class="field"><div class="top"><span>Прозрачность</span><span id="onionOpaVal">35%</span></div>
+        <input type="range" id="onionOpa" min="5" max="90" value="35" aria-label="Прозрачность onion skin"></div>
+      <div class="field"><div class="top"><span>Глубина (срезов в каждую сторону)</span><span id="onionDepthVal">2</span></div>
+        <input type="range" id="onionDepth" min="1" max="16" value="2" aria-label="Глубина onion skin"></div>
+      <p class="hint">Меньший номер среза — <b>светлый</b> оттенок материала (прошлое), больший — <b>тёмный</b> (будущее). Цвет берётся из самого материала.</p>
+    </div>
+
+    <div class="group">
       <div class="label">История</div>
       <div class="grid2">
         <button class="tbtn" id="undoBtn" type="button" disabled title="Ctrl+Z">Отменить</button>
@@ -677,14 +689,25 @@ void main(){
   // CPU-лукап метка → RGBA для срезов
   var palR = new Uint8Array(256), palG = new Uint8Array(256),
       palB = new Uint8Array(256), palA = new Uint8Array(256);
+  // Ф4: оттенки того же материала для onion skin —
+  // светлый (прошлое) и тёмный (будущее), прозрачность задаёт globalAlpha
+  var palRL = new Uint8Array(256), palGL = new Uint8Array(256), palBL = new Uint8Array(256);
+  var palRD = new Uint8Array(256), palGD = new Uint8Array(256), palBD = new Uint8Array(256);
 
   function rebuildPaletteArrays() {
     palR.fill(0); palG.fill(0); palB.fill(0); palA.fill(0);
+    palRL.fill(0); palGL.fill(0); palBL.fill(0);
+    palRD.fill(0); palGD.fill(0); palBD.fill(0);
     for (var i = 0; i < MATERIALS.length; i++) {
       var m = MATERIALS[i];
       var c = parseHex(m.color);
       palR[m.id] = c[0]; palG[m.id] = c[1]; palB[m.id] = c[2];
       palA[m.id] = m.visible ? 255 : 0;
+      // светлый: смесь с белым 55%, тёмный: затемнение в 2 раза
+      palRL[m.id] = Math.round(c[0] + (255 - c[0]) * 0.55);
+      palGL[m.id] = Math.round(c[1] + (255 - c[1]) * 0.55);
+      palBL[m.id] = Math.round(c[2] + (255 - c[2]) * 0.55);
+      palRD[m.id] = c[0] >> 1; palGD[m.id] = c[1] >> 1; palBD[m.id] = c[2] >> 1;
     }
   }
 
@@ -850,6 +873,96 @@ void main(){
   }
   function renderView(v) {
     v.ctx.putImageData(getSliceImageData(v), 0, 0);
+    if (onionSkin.enabled) drawOnionSkin(v);
+  }
+
+  /* ---------- Ф4: onion skin — соседние срезы поверх текущего ---------- */
+  // Прошлое (меньший номер среза) — светлый оттенок материала, будущее —
+  // тёмный. Цвет каждого вокселя берётся из палитры его материала,
+  // прозрачность задаёт globalAlpha и падает с расстоянием.
+  var onionSkin = { enabled: false, opacity: 0.35, depth: 2 };
+
+  // Индекс среза ограничен осью вида: frontal = Z, sagittal = X, axial = Y
+  function onionAxisMax(v) {
+    if (v.key === 'frontal') return VD - 1;
+    if (v.key === 'sagittal') return VW - 1;
+    return VH - 1;
+  }
+
+  // Силуэт среза sliceIdx: занятые и видимые воксели окрашиваются оттенком
+  // СВОЕГО материала (light/dark), остальные прозрачны.
+  // Циклы индексации — те же, что в getSliceImageData, поэтому силуэт
+  // совпадает с пикселями основного среза 1:1.
+  function getOnionCanvas(v, sliceIdx, mode) {
+    var img = v.onionImg;
+    if (!img || img.width !== v.W_p || img.height !== v.H_p) {
+      img = v.onionImg = v.ctx.createImageData(v.W_p, v.H_p);
+    }
+    var d = img.data, x, y, z, vi, lab, o;
+    var cR = mode === 'light' ? palRL : palRD;
+    var cG = mode === 'light' ? palGL : palGD;
+    var cB = mode === 'light' ? palBL : palBD;
+
+    if (v.key === 'frontal') {
+      var n = VW * VH;
+      var base = sliceIdx * n;
+      for (var i2 = 0; i2 < n; i2++) {
+        o = i2 * 4;
+        lab = volLabels[base + i2];
+        if (lab && palA[lab]) { d[o] = cR[lab]; d[o+1] = cG[lab]; d[o+2] = cB[lab]; d[o+3] = 255; }
+        else d[o+3] = 0;
+      }
+    } else if (v.key === 'sagittal') {
+      var idx = 0;
+      for (y = 0; y < VH; y++) {
+        for (z = 0; z < VD; z++) {
+          vi = (z * VH + y) * VW + sliceIdx;
+          lab = volLabels[vi];
+          o = idx;
+          if (lab && palA[lab]) { d[o] = cR[lab]; d[o+1] = cG[lab]; d[o+2] = cB[lab]; d[o+3] = 255; }
+          else d[o+3] = 0;
+          idx += 4;
+        }
+      }
+    } else {
+      var idx2 = 0;
+      for (var pz = 0; pz < VD; pz++) {
+        z = VD - 1 - pz;
+        var zBase = z * VH + sliceIdx;
+        for (x = 0; x < VW; x++) {
+          vi = zBase * VW + x;
+          lab = volLabels[vi];
+          o = idx2;
+          if (lab && palA[lab]) { d[o] = cR[lab]; d[o+1] = cG[lab]; d[o+2] = cB[lab]; d[o+3] = 255; }
+          else d[o+3] = 0;
+          idx2 += 4;
+        }
+      }
+    }
+    if (!v.onionCv) v.onionCv = document.createElement('canvas');
+    v.onionCv.width = v.W_p;
+    v.onionCv.height = v.H_p;
+    v.onionCv.getContext('2d').putImageData(img, 0, 0);
+    return v.onionCv;
+  }
+
+  function drawOnionSkin(v) {
+    var maxI = onionAxisMax(v);
+    var ctx = v.ctx;
+    for (var d = onionSkin.depth; d >= 1; d--) {
+      var w = onionSkin.opacity * (onionSkin.depth + 1 - d) / (onionSkin.depth + 1);
+      if (w < 0.03) continue; // дальше порога всё равно невидимо — не строим
+      var prev = v.slice - d, next = v.slice + d;
+      if (prev >= 0 && prev <= maxI) {
+        ctx.globalAlpha = w;
+        ctx.drawImage(getOnionCanvas(v, prev, 'light'), 0, 0);
+      }
+      if (next >= 0 && next <= maxI) {
+        ctx.globalAlpha = w;
+        ctx.drawImage(getOnionCanvas(v, next, 'dark'), 0, 0);
+      }
+    }
+    ctx.globalAlpha = 1;
   }
   function renderAllViews() {
     renderView(views.frontal);
@@ -1779,6 +1892,26 @@ void main(){
     });
   });
 
+  /* ---------- Ф4: onion skin ---------- */
+  $('onionOn').addEventListener('change', function () {
+    onionSkin.enabled = this.checked;
+    renderAllViews();
+  });
+  $('onionOpa').addEventListener('input', function () {
+    onionSkin.opacity = +this.value / 100;
+    $('onionOpaVal').textContent = this.value + '%';
+    paintRange(this);
+    if (onionSkin.enabled) renderAllViews();
+  });
+  paintRange($('onionOpa'));
+  $('onionDepth').addEventListener('input', function () {
+    onionSkin.depth = +this.value;
+    $('onionDepthVal').textContent = this.value;
+    paintRange(this);
+    if (onionSkin.enabled) renderAllViews();
+  });
+  paintRange($('onionDepth'));
+
   /* ---------- Режим 3D ---------- */
   document.querySelectorAll('#renderSeg button').forEach(function (b) {
     b.addEventListener('click', function () {
@@ -2314,6 +2447,7 @@ void main(){
       camera: { yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, roll: cam.roll, fov: cam.fov },
       slices: { frontal: views.frontal.slice, sagittal: views.sagittal.slice, axial: views.axial.slice },
       activeMaterialId: activeMaterialId,
+      onion: { enabled: onionSkin.enabled, opacity: onionSkin.opacity, depth: onionSkin.depth },
       anyData: anyData
     };
   }
@@ -2359,6 +2493,18 @@ void main(){
       if (views.axial) setSlice(views.axial, m.slices.axial);
     }
     if (m.activeMaterialId && matById[m.activeMaterialId]) activeMaterialId = m.activeMaterialId;
+    if (m.onion) {
+      onionSkin.enabled = !!m.onion.enabled;
+      onionSkin.opacity = (typeof m.onion.opacity === 'number') ? m.onion.opacity : 0.35;
+      onionSkin.depth = (typeof m.onion.depth === 'number') ? m.onion.depth : 2;
+      $('onionOn').checked = onionSkin.enabled;
+      $('onionOpa').value = Math.round(onionSkin.opacity * 100);
+      $('onionOpaVal').textContent = $('onionOpa').value + '%';
+      paintRange($('onionOpa'));
+      $('onionDepth').value = onionSkin.depth;
+      $('onionDepthVal').textContent = onionSkin.depth;
+      paintRange($('onionDepth'));
+    }
     anyData = !!m.anyData;
   }
 
