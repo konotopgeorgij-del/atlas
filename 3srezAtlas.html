@@ -500,7 +500,8 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
       </div>
       <input type="file" id="openAtlasFile" accept=".3srez" hidden>
       <input type="file" id="importVolFile" accept=".nrrd,.nhdr,.nii,.nii.gz,.gz" hidden>
-      <p class="hint">Проект .3srez — свои файлы. NRRD/NIfTI — обмен с 3D Slicer / ITK-SNAP (метки uint8).</p>
+      <input type="file" id="sceneFile" accept=".json,application/json" hidden>
+      <p class="hint">Проект .3srez — свои файлы. NRRD/NIfTI — обмен с 3D Slicer / ITK-SNAP. JSON-сцена — обмен с ИИ: нейронка пишет примитивы (трубки, эллипсоиды), Atlas строит объём.</p>
     </div>
 
     <div class="group">
@@ -544,6 +545,9 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     <div class="menu-sep"></div>
     <button class="menu-item" id="exportNrrd" type="button" role="menuitem">Экспорт NRRD (+цвета)</button>
     <button class="menu-item" id="importVol" type="button" role="menuitem">Импорт NRRD / NIfTI…</button>
+    <div class="menu-sep"></div>
+    <button class="menu-item" id="importScene" type="button" role="menuitem">Импорт сцены (JSON)…</button>
+    <button class="menu-item" id="exportScene" type="button" role="menuitem">Экспорт сцены (JSON)</button>
   </div>
   <div class="menu" id="resMenu" hidden role="menu" aria-label="Разрешение">
     <div class="field"><div class="top"><span>Пресет</span></div>
@@ -2717,6 +2721,385 @@ void main(){
     }).catch(function (err) {
       console.error('[import] ошибка импорта', err);
       alert('Не удалось импортировать: ' + (err && err.message ? err.message : err));
+    });
+  });
+
+  /* ---------- Файл: JSON-сцена — обмен с ИИ ----------
+     Формат 3srez-scene v1:
+     { "format":"3srez-scene", "version":1, "N":256, "objects":[ ... ] }
+     Объекты (рисуются по порядку, поздние поверх ранних):
+       { "op":"sphere",    "mat":7, "c":[x,y,z], "r":R }
+       { "op":"ellipsoid", "mat":7, "c":[x,y,z], "r":[rx,ry,rz], "rot":[ax,ay,az] }
+       { "op":"tube",      "mat":7, "path":[[x,y,z],...], "r":R | [r0,r1], "smooth":true }
+     "mode":"erase" у любого объекта — стирает (пишет метку 0).
+     Координаты — воксели куба N³; index=(z*N+y)*N+x. mat: 1..13. */
+  var SCENE_MAX_OBJECTS = 20000, SCENE_MAX_PATH = 512, SCENE_MAX_EXPORT = 1200;
+
+  function sceneRotMatrix(ax, ay, az) { // R = Rz·Ry·Rx, градусы
+    var d = Math.PI / 180;
+    var cx = Math.cos(ax * d), sx = Math.sin(ax * d);
+    var cy = Math.cos(ay * d), sy = Math.sin(ay * d);
+    var cz = Math.cos(az * d), sz = Math.sin(az * d);
+    return [
+      cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx,
+      sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx,
+      -sy,     cy * sx,                cy * cx
+    ];
+  }
+  function sceneNum(v, def) {
+    v = +v;
+    return isFinite(v) ? v : (def || 0);
+  }
+  function sceneRadii(o) {
+    if (o.op === 'sphere') { var r = Math.max(0.5, sceneNum(o.r, 1)); return [r, r, r]; }
+    var r3 = o.r;
+    if (!Array.isArray(r3)) r3 = [r3, r3, r3];
+    return [Math.max(0.5, sceneNum(r3[0], 1)), Math.max(0.5, sceneNum(r3[1], 1)), Math.max(0.5, sceneNum(r3[2], 1))];
+  }
+  // Шар радиуса rr с центром (fx,fy,fz): пишет erase?0:mat
+  function sceneStampBall(labels, N, fx, fy, fz, rr, mat, erase) {
+    var ir = Math.ceil(rr);
+    var x0 = Math.max(0, Math.floor(fx) - ir), x1 = Math.min(N - 1, Math.ceil(fx) + ir);
+    var y0 = Math.max(0, Math.floor(fy) - ir), y1 = Math.min(N - 1, Math.ceil(fy) + ir);
+    var z0 = Math.max(0, Math.floor(fz) - ir), z1 = Math.min(N - 1, Math.ceil(fz) + ir);
+    var r2 = rr * rr, val = erase ? 0 : mat, painted = 0;
+    for (var z = z0; z <= z1; z++) {
+      var dz = z - fz;
+      for (var y = y0; y <= y1; y++) {
+        var dy = y - fy, rowBase = (z * N + y) * N;
+        for (var x = x0; x <= x1; x++) {
+          var dx = x - fx;
+          if (dx * dx + dy * dy + dz * dz <= r2) { labels[rowBase + x] = val; painted++; }
+        }
+      }
+    }
+    return painted;
+  }
+  function scenePaintEllipsoid(labels, N, o, mat, erase) {
+    var c = o.c, r = sceneRadii(o);
+    var rot = Array.isArray(o.rot) ? o.rot : [0, 0, 0];
+    var m = sceneRotMatrix(sceneNum(rot[0]), sceneNum(rot[1]), sceneNum(rot[2]));
+    var R = Math.max(r[0], r[1], r[2]);
+    var cx = sceneNum(c[0]), cy = sceneNum(c[1]), cz = sceneNum(c[2]);
+    var val = erase ? 0 : mat, painted = 0;
+    var x0 = Math.max(0, Math.floor(cx - R)), x1 = Math.min(N - 1, Math.ceil(cx + R));
+    var y0 = Math.max(0, Math.floor(cy - R)), y1 = Math.min(N - 1, Math.ceil(cy + R));
+    var z0 = Math.max(0, Math.floor(cz - R)), z1 = Math.min(N - 1, Math.ceil(cz + R));
+    for (var z = z0; z <= z1; z++) {
+      for (var y = y0; y <= y1; y++) {
+        for (var x = x0; x <= x1; x++) {
+          var px = x - cx, py = y - cy, pz = z - cz;
+          // q = Rᵀ·(p−c) — в локальные оси эллипсоида
+          var qx = m[0] * px + m[3] * py + m[6] * pz;
+          var qy = m[1] * px + m[4] * py + m[7] * pz;
+          var qz = m[2] * px + m[5] * py + m[8] * pz;
+          if ((qx * qx) / (r[0] * r[0]) + (qy * qy) / (r[1] * r[1]) + (qz * qz) / (r[2] * r[2]) <= 1) {
+            labels[(z * N + y) * N + x] = val;
+            painted++;
+          }
+        }
+      }
+    }
+    return painted;
+  }
+  function scenePaintTube(labels, N, o, mat, erase) {
+    var path = o.path;
+    if (!Array.isArray(path) || path.length < 2) return 0;
+    if (path.length > SCENE_MAX_PATH) path = path.slice(0, SCENE_MAX_PATH);
+    var pts = [];
+    for (var i = 0; i < path.length; i++) {
+      pts.push([sceneNum(path[i][0]), sceneNum(path[i][1]), sceneNum(path[i][2])]);
+    }
+    var radii = o.r;
+    var r0, r1;
+    if (Array.isArray(radii)) { r0 = Math.max(0.5, sceneNum(radii[0], 1)); r1 = Math.max(0.5, sceneNum(radii[1], 1)); }
+    else { r0 = r1 = Math.max(0.5, sceneNum(radii, 1)); }
+    // длина пути (для плотности сэмплов и интерполяции радиуса)
+    var segLen = [], total = 0;
+    for (i = 0; i < pts.length - 1; i++) {
+      var L = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1], pts[i + 1][2] - pts[i][2]);
+      segLen.push(L); total += L;
+    }
+    if (total <= 0) return 0;
+    var smooth = o.smooth !== false && pts.length > 2;
+    var painted = 0, acc = 0, step = 0.4;
+    for (i = 0; i < pts.length - 1; i++) {
+      var p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+      var L = segLen[i];
+      var n = Math.max(1, Math.ceil(L / step));
+      for (var s = 0; s < n; s++) {
+        var t = s / n;
+        var fx, fy, fz;
+        if (smooth) { // Catmull-Rom
+          var t2 = t * t, t3 = t2 * t;
+          fx = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+          fy = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+          fz = 0.5 * ((2 * p1[2]) + (-p0[2] + p2[2]) * t + (2 * p0[2] - 5 * p1[2] + 4 * p2[2] - p3[2]) * t2 + (-p0[2] + 3 * p1[2] - 3 * p2[2] + p3[2]) * t3);
+        } else {
+          fx = p1[0] + (p2[0] - p1[0]) * t;
+          fy = p1[1] + (p2[1] - p1[1]) * t;
+          fz = p1[2] + (p2[2] - p1[2]) * t;
+        }
+        var rr = r0 + (r1 - r0) * ((acc + L * t) / total);
+        painted += sceneStampBall(labels, N, fx, fy, fz, rr, mat, erase);
+      }
+      acc += L;
+    }
+    // последняя точка точно по пути
+    var lp = pts[pts.length - 1];
+    painted += sceneStampBall(labels, N, lp[0], lp[1], lp[2], r1, mat, erase);
+    return painted;
+  }
+
+  function applyScene(scene, name) {
+    try {
+      if (!scene || scene.format !== '3srez-scene') {
+        alert('Это не JSON-сцена 3srez (нет format:"3srez-scene").');
+        return;
+      }
+      var N = Math.round(sceneNum(scene.N, 0));
+      if (N < 32 || N > MAX_RES) {
+        alert('Размер сцены N=' + scene.N + ' недопустим (32…' + MAX_RES + ').');
+        return;
+      }
+      var objects = scene.objects;
+      if (!Array.isArray(objects) || !objects.length) {
+        alert('В сцене нет объектов (objects).');
+        return;
+      }
+      if (objects.length > SCENE_MAX_OBJECTS) objects = objects.slice(0, SCENE_MAX_OBJECTS);
+      var labels = new Uint8Array(N * N * N);
+      var painted = 0, warnings = [];
+      for (var i = 0; i < objects.length; i++) {
+        try {
+          var o = objects[i] || {};
+          var erase = o.mode === 'erase';
+          var mat = Math.round(sceneNum(o.mat, 0));
+          if (!erase && (mat < 1 || mat > 13)) { warnings.push('#' + i + ': mat=' + o.mat + ' (нужно 1–13)'); continue; }
+          var cnt = 0;
+          if (o.op === 'sphere' || o.op === 'ellipsoid') cnt = scenePaintEllipsoid(labels, N, o, mat, erase);
+          else if (o.op === 'tube') cnt = scenePaintTube(labels, N, o, mat, erase);
+          else { warnings.push('#' + i + ': неизвестный op "' + o.op + '"'); continue; }
+          painted += cnt;
+        } catch (err) {
+          warnings.push('#' + i + ': ' + (err && err.message ? err.message : err));
+        }
+      }
+      if (!painted) {
+        alert('Сцена не создала ни одного вокселя — проверьте координаты и радиусы.');
+        return;
+      }
+      if (anyData && !confirm('Импорт сцены «' + name + '» заменит текущий объём. Продолжить?')) return;
+      if (!applyProject({ version: 1, N: N, anyData: true }, labels)) {
+        alert('Не удалось применить сцену.');
+        return;
+      }
+      scheduleAutosave();
+      console.log('[scene] применена:', name, 'N=' + N, 'объектов=' + objects.length, 'вокселей=' + painted);
+      if (warnings.length) {
+        alert('Сцена применена, но ' + warnings.length + ' объект(ов) пропущено:\n' + warnings.slice(0, 8).join('\n') + (warnings.length > 8 ? '\n…' : ''));
+      }
+    } catch (err) {
+      console.error('[scene] ошибка импорта', err);
+      alert('Не удалось импортировать сцену: ' + (err && err.message ? err.message : err));
+    }
+  }
+
+  // Аппроксимация: связные компоненты (6-соседей) каждой метки → эллипсоиды
+  function sceneJacobi(c) { // ковариация [xx,xy,xz,yy,yz,zz] → (значения, векторы-столбцы)
+    var a = [[c[0], c[1], c[2]], [c[1], c[3], c[4]], [c[2], c[4], c[5]]];
+    var v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+    for (var s = 0; s < 40; s++) {
+      if (Math.abs(a[0][1]) + Math.abs(a[0][2]) + Math.abs(a[1][2]) < 1e-10) break;
+      for (var p = 0; p < 2; p++) for (var q = p + 1; q < 3; q++) {
+        var apq = a[p][q];
+        if (Math.abs(apq) < 1e-13) continue;
+        var theta = (a[q][q] - a[p][p]) / (2 * apq);
+        var t = (theta >= 0 ? 1 : -1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+        var cs = 1 / Math.sqrt(t * t + 1), sn = t * cs, k;
+        for (k = 0; k < 3; k++) {
+          var apk = a[p][k], aqk = a[q][k];
+          a[p][k] = cs * apk - sn * aqk; a[q][k] = sn * apk + cs * aqk;
+        }
+        for (k = 0; k < 3; k++) {
+          var akp = a[k][p], akq = a[k][q];
+          a[k][p] = cs * akp - sn * akq; a[k][q] = sn * akp + cs * akq;
+          var vkp = v[k][p], vkq = v[k][q];
+          v[k][p] = cs * vkp - sn * vkq; v[k][q] = sn * vkp + cs * vkq;
+        }
+      }
+    }
+    return { vals: [a[0][0], a[1][1], a[2][2]], vecs: v };
+  }
+
+  // Эллипсоид → объект сцены (столбцы vecs — оси; углы Эйлера для R=Rz·Ry·Rx)
+  function sceneEmitEllipsoid(out, mat, cx, cy, cz, rad, vecs, n, N) {
+    if (out.length >= SCENE_MAX_EXPORT) return false;
+    var beta = Math.asin(Math.max(-1, Math.min(1, -vecs[0][2])));
+    var alpha = Math.atan2(vecs[1][2], vecs[2][2]);
+    var gamma = Math.atan2(vecs[0][1], vecs[0][0]);
+    var deg = 180 / Math.PI;
+    out.push({
+      op: 'ellipsoid', mat: mat,
+      c: [+cx.toFixed(1), +cy.toFixed(1), +cz.toFixed(1)],
+      r: [+rad[0].toFixed(1), +rad[1].toFixed(1), +rad[2].toFixed(1)],
+      rot: [+(alpha * deg).toFixed(1), +(beta * deg).toFixed(1), +(gamma * deg).toFixed(1)],
+      vox: n
+    });
+    return true;
+  }
+
+  // Рекурсивная аппроксимация кластера: эллипсоид по ковариации; если
+  // кластер в него плохо ложится (полая оболочка, трубка) — делим по главной
+  // оси на 2/4 части и повторяем, пока части не станут «эллипсоидальными»
+  function sceneFitCluster(idx, mat, depth, out, N) {
+    var n = idx.length;
+    if (n < 4 || out.length >= SCENE_MAX_EXPORT) return; // совсем мелочь — шум, пропускаем
+    var sx = 0, sy = 0, sz = 0, i, g, z, rem, y, x;
+    for (i = 0; i < n; i++) {
+      g = idx[i]; z = (g / (N * N)) | 0; rem = g - z * N * N; y = (rem / N) | 0; x = rem - y * N;
+      sx += x; sy += y; sz += z;
+    }
+    var cx = sx / n, cy = sy / n, cz = sz / n;
+    var sxx = 0, syy = 0, szz = 0, sxy = 0, sxz = 0, syz = 0;
+    for (i = 0; i < n; i++) {
+      g = idx[i]; z = (g / (N * N)) | 0; rem = g - z * N * N; y = (rem / N) | 0; x = rem - y * N;
+      var ax = x - cx, ay = y - cy, az = z - cz;
+      sxx += ax * ax; syy += ay * ay; szz += az * az;
+      sxy += ax * ay; sxz += ax * az; syz += ay * az;
+    }
+    var eig = sceneJacobi([sxx / n, sxy / n, sxz / n, syy / n, syz / n, szz / n]);
+    var order = [0, 1, 2].sort(function (a, b) { return eig.vals[b] - eig.vals[a]; });
+    var vals = [0, 0, 0], vecs = [[], [], []]; // пустые! (заполняются push'ем ниже)
+    for (var c = 0; c < 3; c++) {
+      vals[c] = Math.max(1e-4, eig.vals[order[c]]);
+      for (var r2 = 0; r2 < 3; r2++) vecs[c].push(eig.vecs[r2][order[c]]);
+    }
+    var det = vecs[0][0] * (vecs[1][1] * vecs[2][2] - vecs[1][2] * vecs[2][1])
+            - vecs[0][1] * (vecs[1][0] * vecs[2][2] - vecs[1][2] * vecs[2][0])
+            + vecs[0][2] * (vecs[1][0] * vecs[2][1] - vecs[1][1] * vecs[2][0]);
+    if (det < 0) { vecs[2] = [-vecs[2][0], -vecs[2][1], -vecs[2][2]]; }
+    var rad = [0, 0, 0];
+    for (c = 0; c < 3; c++) rad[c] = Math.min(N, Math.max(1, Math.sqrt(5 * vals[c])));
+    // доля вокселей кластера внутри эллипсоида + переполнение объёма;
+    // заодно меряем реальный размах по каждой оси (защита от «игл»
+    // на редких пунктирных цепочках из немногих вокселей)
+    var inside = 0;
+    var tmin = [Infinity, Infinity, Infinity], tmax = [-Infinity, -Infinity, -Infinity];
+    for (i = 0; i < n; i++) {
+      g = idx[i]; z = (g / (N * N)) | 0; rem = g - z * N * N; y = (rem / N) | 0; x = rem - y * N;
+      var px = x - cx, py = y - cy, pz = z - cz;
+      var qx = vecs[0][0] * px + vecs[0][1] * py + vecs[0][2] * pz;
+      var qy = vecs[1][0] * px + vecs[1][1] * py + vecs[1][2] * pz;
+      var qz = vecs[2][0] * px + vecs[2][1] * py + vecs[2][2] * pz;
+      if (qx < tmin[0]) tmin[0] = qx; if (qx > tmax[0]) tmax[0] = qx;
+      if (qy < tmin[1]) tmin[1] = qy; if (qy > tmax[1]) tmax[1] = qy;
+      if (qz < tmin[2]) tmin[2] = qz; if (qz > tmax[2]) tmax[2] = qz;
+      var dd = (qx * qx) / (rad[0] * rad[0]) + (qy * qy) / (rad[1] * rad[1]) + (qz * qz) / (rad[2] * rad[2]);
+      if (dd <= 1) inside++;
+    }
+    for (c = 0; c < 3; c++) {
+      rad[c] = Math.min(rad[c], (tmax[c] - tmin[c]) / 2 + 0.75); // не длиннее реального размаха
+      if (n <= 10) rad[c] = Math.min(rad[c], 3);                 // мелочь — только компактные шарики
+    }
+    var Ve = 4.18879 * rad[0] * rad[1] * rad[2];
+    var ratio = Ve / n;
+    if (depth >= 8 || n <= 10 || (inside / n >= 0.78 && ratio <= 2.4)) {
+      sceneEmitEllipsoid(out, mat, cx, cy, cz, rad, vecs, n, N);
+      return;
+    }
+    // сплит по самой длинной оси
+    var axis = (rad[0] >= rad[1] && rad[0] >= rad[2]) ? 0 : (rad[1] >= rad[2] ? 1 : 2);
+    var proj = new Float64Array(n);
+    for (i = 0; i < n; i++) {
+      g = idx[i]; z = (g / (N * N)) | 0; rem = g - z * N * N; y = (rem / N) | 0; x = rem - y * N;
+      proj[i] = vecs[axis][0] * (x - cx) + vecs[axis][1] * (y - cy) + vecs[axis][2] * (z - cz);
+    }
+    var sorted = Array.prototype.slice.call(proj).sort(function (a, b) { return a - b; });
+    var parts = (ratio > 6 || n > 30000) ? 4 : 2;
+    var bounds = [];
+    for (var k2 = 1; k2 < parts; k2++) bounds.push(sorted[Math.floor(n * k2 / parts)]);
+    var buckets = [];
+    for (var k3 = 0; k3 < parts; k3++) buckets.push([]);
+    for (i = 0; i < n; i++) {
+      var b = 0; // корзина по ЗНАЧЕНИЮ проекции (порядок обхода произвольный)
+      while (b < bounds.length && proj[i] > bounds[b]) b++;
+      buckets[b].push(idx[i]);
+    }
+    if (buckets.length < 2) { // вырожденный сплит — вынужденно эмитим
+      sceneEmitEllipsoid(out, mat, cx, cy, cz, rad, vecs, n, N);
+      return;
+    }
+    for (i = 0; i < buckets.length; i++) {
+      if (buckets[i].length) sceneFitCluster(buckets[i], mat, depth + 1, out, N);
+    }
+  }
+
+  function exportSceneFile() {
+    try {
+      if (!anyData) { alert('Объём пуст — экспортировать нечего.'); return; }
+      var N = VW;
+      var visited = new Uint8Array(volLabels.length);
+      var queue = new Int32Array(volLabels.length);
+      var objects = [];
+      var DX = [1, -1, 0, 0, 0, 0], DY = [0, 0, 1, -1, 0, 0], DZ = [0, 0, 0, 0, 1, -1];
+      var qt = 0, totalVox = 0;
+      for (var start = 0; start < volLabels.length; start++) {
+        var lab = volLabels[start];
+        if (!lab || visited[start]) continue;
+        var base = qt, qh = base;
+        queue[qt++] = start; visited[start] = 1;
+        while (qh < qt) {
+          var g = queue[qh++];
+          var z = (g / (N * N)) | 0, rem = g - z * N * N, y = (rem / N) | 0, x = rem - y * N;
+          for (var d = 0; d < 6; d++) {
+            var nx = x + DX[d], ny = y + DY[d], nz = z + DZ[d];
+            if (nx < 0 || ny < 0 || nz < 0 || nx >= N || ny >= N || nz >= N) continue;
+            var nIdx = (nz * N + ny) * N + nx;
+            if (!visited[nIdx] && volLabels[nIdx] === lab) { visited[nIdx] = 1; queue[qt++] = nIdx; }
+          }
+        }
+        var comp = queue.subarray(base, qt);
+        if (comp.length < 8) continue;
+        totalVox += comp.length;
+        sceneFitCluster(Array.prototype.slice.call(comp), lab, 0, objects, N);
+      }
+      if (!objects.length) { alert('Не удалось выделить объекты для экспорта.'); return; }
+      var truncated = objects.length >= SCENE_MAX_EXPORT;
+      var scene = {
+        format: '3srez-scene', version: 1, N: N, approx: true,
+        objects: objects,
+        palette: MATERIALS.map(function (m) { return { id: m.id, name: m.name, color: m.color }; }),
+        note: 'Аппроксимация: связные компоненты рекурсивно разбиты на части, каждая заменена эллипсоидом ' +
+              '(vox — вокселей в части). Координаты — воксели куба N³, index=(z*N+y)*N+x. Повторный импорт приблизителен.'
+      };
+      var json = JSON.stringify(scene, null, 2);
+      var blob = new Blob([json], { type: 'application/json' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = '3srez-scene-' + new Date().toISOString().slice(0, 10) + '.json';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+      console.log('[scene] экспортирована:', a.download, 'объектов=' + objects.length, 'вокселей≈' + totalVox);
+      if (truncated) alert('Достигнут лимит ' + SCENE_MAX_EXPORT + ' объектов — экспорт неполный.');
+    } catch (err) {
+      console.error('[scene] ошибка экспорта', err);
+      alert('Не удалось экспортировать сцену: ' + (err && err.message ? err.message : err));
+    }
+  }
+
+  $('exportScene').addEventListener('click', exportSceneFile);
+  $('importScene').addEventListener('click', function () { $('sceneFile').click(); });
+  $('sceneFile').addEventListener('change', function () {
+    var f = this.files && this.files[0];
+    this.value = '';
+    if (!f) return;
+    f.text().then(function (txt) {
+      var scene = JSON.parse(txt); // ошибка парсинга — поймается ниже
+      applyScene(scene, f.name);
+    }).catch(function (err) {
+      console.error('[scene] ошибка чтения', err);
+      alert('Не удалось прочитать JSON: ' + (err && err.message ? err.message : err));
     });
   });
 
