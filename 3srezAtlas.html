@@ -1069,6 +1069,9 @@ void main(){
   var redoStack = [];
   var UNDO_LIMIT = 50;
   var strokeUndo = null; // незакрытая запись текущего штриха
+  // Оптимизация: штамп ставит флаг только при фактическом изменении вокселя —
+  // finalizeStrokeUndo не сравнивает весь бокс по байту
+  var strokeChanged = false;
 
   function copyBoxFromVol(dst, x0, y0, z0, x1, y1, z1, w, h) {
     var rw = x1 - x0 + 1;
@@ -1100,6 +1103,7 @@ void main(){
       var before0 = new Uint8Array(w0 * h0 * (z1 - z0 + 1));
       copyBoxFromVol(before0, x0, y0, z0, x1, y1, z1, w0, h0);
       strokeUndo = { box: { x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1 }, w: w0, h: h0, before: before0, after: null };
+      strokeChanged = false; // новый штрих — счётчик изменений с нуля
       return;
     }
     var b = strokeUndo.box;
@@ -1133,14 +1137,11 @@ void main(){
     if (!strokeUndo) return;
     var e = strokeUndo;
     strokeUndo = null;
+    // Штрих без фактических изменений не сохраняем (флаг ставит stampBrush)
+    if (!strokeChanged) { strokeChanged = false; updateUndoButtons(); return; }
+    strokeChanged = false;
     var after = new Uint8Array(e.before.length);
     copyBoxFromVol(after, e.box.x0, e.box.y0, e.box.z0, e.box.x1, e.box.y1, e.box.z1, e.w, e.h);
-    // Штрих без фактических изменений не сохраняем
-    var changed = false;
-    for (var i = 0; i < after.length; i++) {
-      if (after[i] !== e.before[i]) { changed = true; break; }
-    }
-    if (!changed) { updateUndoButtons(); return; }
     e.after = after;
     undoStack.push(e);
     if (undoStack.length > UNDO_LIMIT) undoStack.shift();
@@ -1152,6 +1153,7 @@ void main(){
     undoStack.length = 0;
     redoStack.length = 0;
     strokeUndo = null;
+    strokeChanged = false;
     updateUndoButtons();
   }
 
@@ -1185,12 +1187,35 @@ void main(){
     updateUndoButtons();
   }
 
-  /* ---------- Штамп объёмной кисти (только внутри bbox) ---------- */
-  function stampBrush(v, cx, cy) {
-    var W = brushWidth;
-    var D = brushDepth;
-    var W2 = W * W, D2 = D * D;
+  /* ---------- Штамп объёмной кисти (прекомпилированный шаблон) ---------- */
+  // Оптимизация: форма компилируется в Int16Array смещений (u, v, w):
+  // u,v — в плоскости среза (радиус W), w — вдоль оси глубины (радиус D).
+  // Шаблон один для всех видов — вид задаёт лишь перестановку осей.
+  // Пересобирается лениво при смене ширины/глубины/формы.
+  var stampOffsets = null, stampKey = '';
+  function buildStampTemplate() {
+    var key = brushWidth + '|' + brushDepth + '|' + brushShape;
+    if (key === stampKey) return stampOffsets;
+    var W = brushWidth, D = brushDepth, W2 = W * W, D2 = D * D;
     var isEllipsoid = (brushShape === 0);
+    var arr = [];
+    for (var w = -D; w <= D; w++) {
+      if (isEllipsoid && D > 0 && (w * w) / D2 > 1) continue;
+      for (var vv = -W; vv <= W; vv++) {
+        for (var uu = -W; uu <= W; uu++) {
+          var q = uu * uu + vv * vv;
+          var inShape = (isEllipsoid && D > 0) ? (q / W2 + (w * w) / D2 <= 1) : (q <= W2);
+          if (inShape) arr.push(uu, vv, w);
+        }
+      }
+    }
+    stampOffsets = new Int16Array(arr);
+    stampKey = key;
+    return stampOffsets;
+  }
+
+  function stampBrush(v, cx, cy) {
+    var offs = buildStampTemplate();
     var isEraser = (tool === 'eraser');
     var writeId = activeMaterialId; // Ф1: пишем ID материала (ластик пишет 0)
 
@@ -1203,17 +1228,17 @@ void main(){
 
     var xMin, xMax, yMin, yMax, zMin, zMax;
     if (v.key === 'frontal') {
-      xMin = vx - W; xMax = vx + W;
-      yMin = vy - W; yMax = vy + W;
-      zMin = vz - D; zMax = vz + D;
+      xMin = vx - brushWidth; xMax = vx + brushWidth;
+      yMin = vy - brushWidth; yMax = vy + brushWidth;
+      zMin = vz - brushDepth; zMax = vz + brushDepth;
     } else if (v.key === 'sagittal') {
-      zMin = vz - W; zMax = vz + W;
-      yMin = vy - W; yMax = vy + W;
-      xMin = vx - D; xMax = vx + D;
+      zMin = vz - brushWidth; zMax = vz + brushWidth;
+      yMin = vy - brushWidth; yMax = vy + brushWidth;
+      xMin = vx - brushDepth; xMax = vx + brushDepth;
     } else {
-      xMin = vx - W; xMax = vx + W;
-      zMin = vz - W; zMax = vz + W;
-      yMin = vy - D; yMax = vy + D;
+      xMin = vx - brushWidth; xMax = vx + brushWidth;
+      zMin = vz - brushWidth; zMax = vz + brushWidth;
+      yMin = vy - brushDepth; yMax = vy + brushDepth;
     }
     xMin = Math.max(0, xMin); xMax = Math.min(VW - 1, xMax);
     yMin = Math.max(0, yMin); yMax = Math.min(VH - 1, yMax);
@@ -1225,53 +1250,33 @@ void main(){
     growStrokeUndo(xMin, yMin, zMin, xMax, yMax, zMax);
 
     var painted = 0;
-    for (var z = zMin; z <= zMax; z++) {
-      var ddz = z - vz;
-      var ddz2 = ddz * ddz;
-      if (isEllipsoid && D > 0) {
-        var qz = ddz2 / D2;
-        if (qz > 1) continue;
+    for (var i = 0; i < offs.length; i += 3) {
+      var du = offs[i], dv = offs[i + 1], dw = offs[i + 2];
+      var x, y, z;
+      if (v.key === 'frontal')       { x = vx + du; y = vy + dv; z = vz + dw; }
+      else if (v.key === 'sagittal') { x = vx + dw; y = vy + dv; z = vz + du; }
+      else                           { x = vx + du; y = vy + dw; z = vz + dv; }
+      if (x < 0 || x >= VW || y < 0 || y >= VH || z < 0 || z >= VD) continue;
+      var vi = (z * VH + y) * VW + x; // Ф1: 1 байт на воксель
+      var cur = volLabels[vi];
+      var write = false;
+      if (isEraser) {
+        // «Своё»: ластик стирает только активный материал
+        // (точная зачистка своей структуры), иначе — всё
+        if (brushMode !== 2) { if (cur !== 0) { volLabels[vi] = 0; write = true; } }
+        else if (cur === writeId) { volLabels[vi] = 0; write = true; }
+      } else if (brushMode === 0) {
+        // «Всё»: пишем везде (запись того же значения — не изменение)
+        if (cur !== writeId) { volLabels[vi] = writeId; write = true; }
+      } else if (cur === 0) {
+        // «Пустое» и «Своё»: чужие материалы не трогаем, в пустое пишем
+        volLabels[vi] = writeId; write = true;
       }
-      for (var y = yMin; y <= yMax; y++) {
-        var ddy = y - vy;
-        var ddy2 = ddy * ddy;
-        var yBase = (z * VH + y) * VW;
-        for (var x = xMin; x <= xMax; x++) {
-          var ddx = x - vx;
-          var ddx2 = ddx * ddx;
-          var inShape;
-          if (v.key === 'frontal') {
-            var q = ddx2 + ddy2;
-            inShape = (isEllipsoid && D > 0) ? (q / W2 + ddz2 / D2 <= 1) : (q <= W2);
-          } else if (v.key === 'sagittal') {
-            var q = ddz2 + ddy2;
-            inShape = (isEllipsoid && D > 0) ? (q / W2 + ddx2 / D2 <= 1) : (q <= W2);
-          } else {
-            var q = ddx2 + ddz2;
-            inShape = (isEllipsoid && D > 0) ? (q / W2 + ddy2 / D2 <= 1) : (q <= W2);
-          }
-          if (!inShape) continue;
-          var vi = yBase + x; // Ф1: 1 байт на воксель
-          var write = false;
-          if (isEraser) {
-            // «Своё»: ластик стирает только активный материал
-            // (точная зачистка своей структуры), иначе — всё
-            if (brushMode !== 2 || volLabels[vi] === writeId) {
-              volLabels[vi] = 0;
-              write = true;
-            }
-          } else if (brushMode === 0) {
-            // «Всё»: пишем везде
-            volLabels[vi] = writeId;
-            write = true;
-          } else if (volLabels[vi] === 0 || volLabels[vi] === writeId) {
-            // «Пустое» и «Своё»: чужие материалы не трогаем;
-            // в пустое пишем, свой материал можно переписать безвредно
-            volLabels[vi] = writeId;
-            write = true;
-          }
-          if (write) painted++;
-        }
+      // (cur === writeId в режимах «Пустое»/«Своё» — перезапись без изменения,
+      // в историю и в счётчик не попадает)
+      if (write) {
+        painted++;
+        strokeChanged = true;
       }
     }
 
@@ -2508,9 +2513,14 @@ void main(){
     };
   }
 
+  // Оптимизация: пока gzip/запись летят, новые автосейвы не обгоняют текущий —
+  // ставятся в очередь и выполняются после завершения с уже свежими данными
+  var autosaveInFlight = false, autosaveQueued = false;
   function runAutosave() {
     autosaveTimer = 0;
     if (!volLabels) return;
+    if (autosaveInFlight) { autosaveQueued = true; return; }
+    autosaveInFlight = true;
     var meta = buildProjectMeta();
     var labelsCopy = volLabels.slice(); // на время асинхронного сжатия
     gzipAsync(labelsCopy).then(function (gz) {
@@ -2521,6 +2531,12 @@ void main(){
       console.log('[autosave] сохранено ' + meta.savedAt + ' (N=' + meta.N + ')');
     }).catch(function (err) {
       console.error('[autosave] ошибка сохранения', err);
+    }).then(function () {
+      autosaveInFlight = false;
+      if (autosaveQueued) {
+        autosaveQueued = false;
+        scheduleAutosave(); // перезапишет устаревшую запись свежим состоянием
+      }
     });
   }
 
