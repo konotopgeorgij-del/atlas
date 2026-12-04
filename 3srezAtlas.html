@@ -3326,7 +3326,19 @@ void main(){
     return [Math.max(0.5, sceneNum(r3[0], 1)), Math.max(0.5, sceneNum(r3[1], 1)), Math.max(0.5, sceneNum(r3[2], 1))];
   }
   // Шар радиуса rr с центром (fx,fy,fz): пишет erase?0:mat
-  function sceneStampBall(labels, N, fx, fy, fz, rr, mat, erase) {
+  // Нанесение одного вокселя с учётом only-ластика:
+  // erase + onlyMat → стирать ТОЛЬКО воксели материала onlyMat (подрезка органа)
+  function sceneApplyVoxel(labels, idx, val, erase, onlyMat) {
+    if (erase) {
+      if (onlyMat !== undefined && onlyMat !== null && labels[idx] !== onlyMat) return false;
+      labels[idx] = 0;
+      return true;
+    }
+    labels[idx] = val;
+    return true;
+  }
+
+  function sceneStampBall(labels, N, fx, fy, fz, rr, mat, erase, onlyMat) {
     var ir = Math.ceil(rr);
     var x0 = Math.max(0, Math.floor(fx) - ir), x1 = Math.min(N - 1, Math.ceil(fx) + ir);
     var y0 = Math.max(0, Math.floor(fy) - ir), y1 = Math.min(N - 1, Math.ceil(fy) + ir);
@@ -3338,13 +3350,15 @@ void main(){
         var dy = y - fy, rowBase = (z * N + y) * N;
         for (var x = x0; x <= x1; x++) {
           var dx = x - fx;
-          if (dx * dx + dy * dy + dz * dz <= r2) { labels[rowBase + x] = val; painted++; }
+          if (dx * dx + dy * dy + dz * dz <= r2) {
+            if (sceneApplyVoxel(labels, rowBase + x, val, erase, onlyMat)) painted++;
+          }
         }
       }
     }
     return painted;
   }
-  function scenePaintEllipsoid(labels, N, o, mat, erase) {
+  function scenePaintEllipsoid(labels, N, o, mat, erase, onlyMat) {
     var c = o.c, r = sceneRadii(o);
     var rot = Array.isArray(o.rot) ? o.rot : [0, 0, 0];
     var m = sceneRotMatrix(sceneNum(rot[0]), sceneNum(rot[1]), sceneNum(rot[2]));
@@ -3363,15 +3377,72 @@ void main(){
           var qy = m[1] * px + m[4] * py + m[7] * pz;
           var qz = m[2] * px + m[5] * py + m[8] * pz;
           if ((qx * qx) / (r[0] * r[0]) + (qy * qy) / (r[1] * r[1]) + (qz * qz) / (r[2] * r[2]) <= 1) {
-            labels[(z * N + y) * N + x] = val;
-            painted++;
+            if (sceneApplyVoxel(labels, (z * N + y) * N + x, val, erase, onlyMat)) painted++;
           }
         }
       }
     }
     return painted;
   }
-  function scenePaintTube(labels, N, o, mat, erase) {
+
+  // Тетраэдр по 4 точкам (pts) — барицентрическая проверка, заполнение внутреннего
+  // объёма. Идея «орган 4 точками»: 4 вершины → 4 треугольные грани → заливка.
+  function scenePaintTetra(labels, N, pts, mat, erase, onlyMat) {
+    var a = pts[0], b = pts[1], c = pts[2], d = pts[3];
+    // ребра от a: b-a, c-a, d-a
+    var e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    var e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    var e3 = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+    // определитель матрицы [e1 e2 e3] = 6·объём
+    var det = e1[0] * (e2[1] * e3[2] - e2[2] * e3[1]) -
+              e1[1] * (e2[0] * e3[2] - e2[2] * e3[0]) +
+              e1[2] * (e2[0] * e3[1] - e2[1] * e3[0]);
+    if (Math.abs(det) < 1e-9) return 0; // вырожденный
+    var xmin = Math.min(a[0], b[0], c[0], d[0]), xmax = Math.max(a[0], b[0], c[0], d[0]);
+    var ymin = Math.min(a[1], b[1], c[1], d[1]), ymax = Math.max(a[1], b[1], c[1], d[1]);
+    var zmin = Math.min(a[2], b[2], c[2], d[2]), zmax = Math.max(a[2], b[2], c[2], d[2]);
+    var val = erase ? 0 : mat, painted = 0;
+    var x0 = Math.max(0, Math.floor(xmin)), x1 = Math.min(N - 1, Math.ceil(xmax));
+    var y0 = Math.max(0, Math.floor(ymin)), y1 = Math.min(N - 1, Math.ceil(ymax));
+    var z0 = Math.max(0, Math.floor(zmin)), z1 = Math.min(N - 1, Math.ceil(zmax));
+    for (var z = z0; z <= z1; z++) {
+      for (var y = y0; y <= y1; y++) {
+        for (var x = x0; x <= x1; x++) {
+          // барицентрические координаты через скалярные тройные произведения
+          var px = x - a[0], py = y - a[1], pz = z - a[2];
+          var l1 = (px * (e2[1] * e3[2] - e2[2] * e3[1]) - py * (e2[0] * e3[2] - e2[2] * e3[0]) + pz * (e2[0] * e3[1] - e2[1] * e3[0])) / det;
+          var l2 = (e1[0] * (py * e3[2] - pz * e3[1]) - e1[1] * (px * e3[2] - pz * e3[0]) + e1[2] * (px * e3[1] - py * e3[0])) / det;
+          var l3 = (e1[0] * (e2[1] * pz - e2[2] * py) - e1[1] * (e2[0] * pz - e2[2] * px) + e1[2] * (e2[0] * py - e2[1] * px)) / det;
+          var l4 = 1 - l1 - l2 - l3;
+          var eps = -1e-9;
+          if (l1 >= eps && l2 >= eps && l3 >= eps && l4 >= eps) {
+            if (sceneApplyVoxel(labels, (z * N + y) * N + x, val, erase, onlyMat)) painted++;
+          }
+        }
+      }
+    }
+    return painted;
+  }
+
+  // Треугольная призма по 6 точкам: нижнее основание pts[0..2], верхнее pts[3..5]
+  // (соответствие по индексу). Заполняется 3 тетраэдрами.
+  function scenePaintPrism(labels, N, o, mat, erase, onlyMat) {
+    var pts = o.pts;
+    if (!Array.isArray(pts) || pts.length < 6) return 0;
+    var P = [];
+    for (var i = 0; i < 6; i++) P.push([sceneNum(pts[i][0]), sceneNum(pts[i][1]), sceneNum(pts[i][2])]);
+    var painted = 0;
+    // разбиение призмы ABC-A'B'C' на тетраэдры:
+    // ABC A', BCB', CAC' ... стандартное разбиение на 3 тетраэдра
+    var tets = [
+      [P[0], P[1], P[2], P[3]],
+      [P[1], P[2], P[3], P[4]],
+      [P[2], P[3], P[4], P[5]]
+    ];
+    for (i = 0; i < tets.length; i++) painted += scenePaintTetra(labels, N, tets[i], mat, erase, onlyMat);
+    return painted;
+  }
+  function scenePaintTube(labels, N, o, mat, erase, onlyMat) {
     var path = o.path;
     if (!Array.isArray(path) || path.length < 2) return 0;
     if (path.length > SCENE_MAX_PATH) path = path.slice(0, SCENE_MAX_PATH);
@@ -3380,9 +3451,19 @@ void main(){
       pts.push([sceneNum(path[i][0]), sceneNum(path[i][1]), sceneNum(path[i][2])]);
     }
     var radii = o.r;
-    var r0, r1;
-    if (Array.isArray(radii)) { r0 = Math.max(0.5, sceneNum(radii[0], 1)); r1 = Math.max(0.5, sceneNum(radii[1], 1)); }
-    else { r0 = r1 = Math.max(0.5, sceneNum(radii, 1)); }
+    var r0, r1, rp = null;
+    if (Array.isArray(radii) && radii.length > 2) {
+      // v2: радиус на каждую точку пути (интерполируется вдоль сегментов)
+      rp = [];
+      for (i = 0; i < pts.length; i++) {
+        rp.push(Math.max(0.5, sceneNum(radii[Math.min(i, radii.length - 1)], 1)));
+      }
+      r0 = rp[0]; r1 = rp[rp.length - 1];
+    } else if (Array.isArray(radii)) {
+      r0 = Math.max(0.5, sceneNum(radii[0], 1)); r1 = Math.max(0.5, sceneNum(radii[1], 1));
+    } else {
+      r0 = r1 = Math.max(0.5, sceneNum(radii, 1));
+    }
     // длина пути (для плотности сэмплов и интерполяции радиуса)
     var segLen = [], total = 0;
     for (i = 0; i < pts.length - 1; i++) {
@@ -3409,14 +3490,17 @@ void main(){
           fy = p1[1] + (p2[1] - p1[1]) * t;
           fz = p1[2] + (p2[2] - p1[2]) * t;
         }
-        var rr = r0 + (r1 - r0) * ((acc + L * t) / total);
-        painted += sceneStampBall(labels, N, fx, fy, fz, rr, mat, erase);
+        // радиус: по точкам пути (v2) или линейный конус по всей длине
+        var rr = rp
+          ? rp[i] + (rp[i + 1] - rp[i]) * t
+          : r0 + (r1 - r0) * ((acc + L * t) / total);
+        painted += sceneStampBall(labels, N, fx, fy, fz, rr, mat, erase, onlyMat);
       }
       acc += L;
     }
     // последняя точка точно по пути
     var lp = pts[pts.length - 1];
-    painted += sceneStampBall(labels, N, lp[0], lp[1], lp[2], r1, mat, erase);
+    painted += sceneStampBall(labels, N, lp[0], lp[1], lp[2], r1, mat, erase, onlyMat);
     return painted;
   }
 
@@ -3506,9 +3590,26 @@ void main(){
           if (!erase && (mat < 1 || mat > 255)) { warnings.push('#' + i + ': mat=' + o.mat + ' (нужно 1–255)'); continue; }
           if (remap && remap[mat] !== undefined) mat = remap[mat];
           if (!erase && !matById[mat]) ensureCustomMaterial(mat); // сцена без палитры
+          // v2: only-ластик — стирать только воксели указанного материала
+          var onlyMat = undefined;
+          if (erase && o.only !== undefined && o.only !== null) {
+            var om = Math.round(sceneNum(o.only, 0));
+            if (remap && remap[om] !== undefined) om = remap[om];
+            if (om < 1 || om > 255 || !matById[om]) { warnings.push('#' + i + ': only=' + o.only + ' (нет такого материала)'); continue; }
+            onlyMat = om;
+          }
           var cnt = 0;
-          if (o.op === 'sphere' || o.op === 'ellipsoid') cnt = scenePaintEllipsoid(labels, N, o, mat, erase);
-          else if (o.op === 'tube') cnt = scenePaintTube(labels, N, o, mat, erase);
+          if (o.op === 'sphere' || o.op === 'ellipsoid') cnt = scenePaintEllipsoid(labels, N, o, mat, erase, onlyMat);
+          else if (o.op === 'tube' || o.op === 'curve') cnt = scenePaintTube(labels, N, o, mat, erase, onlyMat);
+          else if (o.op === 'tetra') {
+            var tp = o.pts;
+            if (Array.isArray(tp) && tp.length >= 4) {
+              var T = [];
+              for (var ti = 0; ti < 4; ti++) T.push([sceneNum(tp[ti][0]), sceneNum(tp[ti][1]), sceneNum(tp[ti][2])]);
+              cnt = scenePaintTetra(labels, N, T, mat, erase, onlyMat);
+            } else warnings.push('#' + i + ': tetra требует pts из 4 точек');
+          }
+          else if (o.op === 'prism') cnt = scenePaintPrism(labels, N, o, mat, erase, onlyMat);
           else { warnings.push('#' + i + ': неизвестный op "' + o.op + '"'); continue; }
           painted += cnt;
         } catch (err) {
