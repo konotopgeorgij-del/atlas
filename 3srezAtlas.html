@@ -3934,17 +3934,27 @@ void main(){
           }
         });
         if (boneVol < 5000) return;
+        var outCount = 0, outSides = { l: 0, r: 0 };
         Object.keys(vol).forEach(function (k) {
           var m = +k, t = matById[m];
           if (!t || isBone(m) || sceneIsVesselMat(m) || vol[m] < 800) return;
           var b = bb[m], out = [], names = ['x', 'y', 'z'];
           for (var a = 0; a < 3; a++) {
-            if (b[a * 2] < boneMin[a] - 4) out.push(names[a] + ':' + b[a * 2] + '<' + boneMin[a]);
-            if (b[a * 2 + 1] > boneMax[a] + 4) out.push(names[a] + ':' + b[a * 2 + 1] + '>' + boneMax[a]);
+            if (b[a * 2] < boneMin[a] - 4) { out.push(names[a] + ':' + b[a * 2] + '<' + boneMin[a]); outSides.r++; }
+            if (b[a * 2 + 1] > boneMax[a] + 4) { out.push(names[a] + ':' + b[a * 2 + 1] + '>' + boneMax[a]); outSides.l++; }
           }
-          if (out.length) warnings.push('«' + t.name + '» выступает за границы скелета (' + out.join(', ') +
-            ') — впиши орган внутрь рёбер или обрежь erase+outside');
+          if (out.length) {
+            outCount++;
+            warnings.push('«' + t.name + '» выступает за границы скелета (' + out.join(', ') +
+              ') — впиши орган внутрь рёбер или обрежь erase+outside');
+          }
         });
+        // Много структур вне скелета с обеих сторон → виноват скелет, а не органы
+        if (outCount >= 2 && outSides.l >= 1 && outSides.r >= 1) {
+          warnings.push('похоже, что скелет нарисован слишком узким или смещённым: ' + outCount +
+            ' структур выступают за него с ОБЕИХ сторон — расширь грудную клетку/таз ' +
+            '(ширина по x ≈ 0.55–0.6·N, от ~0.2·N до ~0.8·N) и сверь план масштабов');
+        }
       })();
       if (anyData && !confirm('Импорт сцены «' + name + '» заменит текущий объём. Продолжить?')) return;
       if (!applyProject({ version: 1, N: N, anyData: true }, labels, true)) {
@@ -3954,7 +3964,7 @@ void main(){
       scheduleAutosave();
       console.log('[scene] применена:', name, 'N=' + N, 'объектов=' + objects.length, 'вокселей=' + painted);
       if (warnings.length) {
-        alert('Сцена применена, но ' + warnings.length + ' объект(ов) пропущено:\n' + warnings.slice(0, 8).join('\n') + (warnings.length > 8 ? '\n…' : ''));
+        alert('Сцена применена. Замечания (' + warnings.length + '):\n' + warnings.slice(0, 8).join('\n') + (warnings.length > 8 ? '\n…' : ''));
       }
     } catch (err) {
       console.error('[scene] ошибка импорта', err);
