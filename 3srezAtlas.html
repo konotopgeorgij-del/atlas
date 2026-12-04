@@ -886,6 +886,11 @@ void main(){
 
   /* ---------- Объём ---------- */
   var volLabels = null; // Ф1: 1 байт на воксель = ID материала, 0 = пусто
+  // Перф: транспонированная копия (x*VD+z)*VH+y — срез X читается последовательно.
+  // Сагиттальный срез по основной копии — байт на каждые VH*VW байт (64 КБ при 256³):
+  // на реальном железе с холодным кэшем это ~5-8 мс на кадр и заметные подлагивания.
+  var volLabelsT = null;
+  var TRANSPOSE_MAX_N = 512; // выше — память дороже скорости, работает резервный путь
   var volTex = null;
   var anyData = false;
   var usedVoxels = 0; // живых вокселей: кисть +, ластик/undo −, anyData = (usedVoxels > 0)
@@ -899,6 +904,7 @@ void main(){
     // не удерживался в памяти, пока выделяется новый
     volLabels = null;
     volLabels = new Uint8Array(VW * VH * VD); // Ф1: вместо RGBA — метки (в 4 раза меньше)
+    volLabelsT = (VW <= TRANSPOSE_MAX_N) ? new Uint8Array(VW * VH * VD) : null;
     anyData = false;
     usedVoxels = 0;
     if (volTex) { gl.deleteTexture(volTex); volTex = null; }
@@ -1001,6 +1007,53 @@ void main(){
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_3D, gridTex);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, gx0, gy0, gz0, w, h, d, gl.RED, gl.UNSIGNED_BYTE, tmp);
+  }
+
+  /* ---------- Перф: транспонированная копия для сагиттального среза ---------- */
+  // Полная пересборка (загрузка проекта, импорт, смена разрешения). Тайлы 64×64
+  // через scratch-буфер: чтение строки за строкой, запись столбец за столбцом —
+  // обе фазы последовательные, иначе полный проход даёт миллион промахов кэша.
+  var T_SCRATCH = new Uint8Array(64 * 64);
+  function rebuildTransposedFull() {
+    if (!volLabelsT) return;
+    var plane = VD * VH, S = 64;
+    for (var z = 0; z < VD; z++) {
+      var zVBase = z * VH * VW, zTBase = z * VH;
+      for (var y0 = 0; y0 < VH; y0 += S) {
+        var y1 = Math.min(y0 + S, VH);
+        for (var x0 = 0; x0 < VW; x0 += S) {
+          var x1 = Math.min(x0 + S, VW), wb = x1 - x0;
+          var si = 0;
+          for (var y = y0; y < y1; y++) {
+            var src = zVBase + y * VW + x0;
+            for (var x = x0; x < x1; x++) T_SCRATCH[si++] = volLabels[src++];
+          }
+          si = 0;
+          for (var x2 = x0; x2 < x1; x2++) {
+            var dst = x2 * plane + zTBase + y0;
+            var s2 = x2 - x0; // столбец scratch: T_SCRATCH[(y-y0)*wb + (x-x0)]
+            for (var y2 = y0; y2 < y1; y2++) { volLabelsT[dst++] = T_SCRATCH[s2]; s2 += wb; }
+          }
+        }
+      }
+    }
+  }
+  // Точечная синхронизация в боксе (кисть, ластик, undo, очистка среза) —
+  // вызывается из expandDirty, когда volLabels уже обновлён
+  function syncTransposedBox(x0, y0, z0, x1, y1, z1) {
+    if (!volLabelsT) return;
+    var plane = VD * VH;
+    for (var z = z0; z <= z1; z++) {
+      var zTBase = z * VH;
+      for (var y = y0; y <= y1; y++) {
+        var src = (z * VH + y) * VW + x0;
+        var dst = x0 * plane + zTBase + y;
+        for (var x = x0; x <= x1; x++) {
+          volLabelsT[dst] = volLabels[src++];
+          dst += plane;
+        }
+      }
+    }
   }
 
   /* ---------- Утилиты ---------- */
@@ -1203,10 +1256,25 @@ void main(){
         out32[p++] = pal32[volLabels[base + i2]];
       }
     } else if (v.key === 'sagittal') {
-      p = 0;
-      for (y = 0; y < VH; y++) {
+      if (volLabelsT) {
+        // Перф: транспонированная копия — срез X читается последовательно
+        // (64 КБ при 256³, целиком в L2), как фронтальный из volLabels.
+        var tBase = slice * VD * VH;
         for (z = 0; z < VD; z++) {
-          out32[p++] = pal32[volLabels[(z * VH + y) * VW + slice]];
+          var ti = tBase + z * VH;
+          for (y = 0; y < VH; y++) {
+            out32[y * VD + z] = pal32[volLabelsT[ti + y]];
+          }
+        }
+      } else {
+        // Резервный путь (N > 512): внутренний цикл по y (шаг VW — работает
+        // предвыборка), а не по z (шаг VH*VW = 64 КБ — промах кэша на каждом
+        // доступе). Запись в ImageData транспонированная, карта пикселей прежняя.
+        for (z = 0; z < VD; z++) {
+          var zRow = z * VH * VW + slice;
+          for (y = 0; y < VH; y++) {
+            out32[y * VD + z] = pal32[volLabels[zRow + y * VW]];
+          }
         }
       }
     } else {
@@ -1388,6 +1456,7 @@ void main(){
       if (y1 > dirtyBox.y1) dirtyBox.y1 = y1;
       if (z1 > dirtyBox.z1) dirtyBox.z1 = z1;
     }
+    syncTransposedBox(x0, y0, z0, x1, y1, z1); // Перф: копия для сагиттального
   }
 
   /* ---------- Ф2: Undo/redo (только затронутый бокс, не снимок объёма) ---------- */
@@ -1773,6 +1842,22 @@ void main(){
   }
 
   /* ---------- Смена слоя ---------- */
+  // Оптимизация: рендер среза батчится через rAF. Прокрутка шлёт несколько
+  // wheel-событий на кадр, а перекрестие меняет сразу два среза — раньше
+  // каждое событие рендерилось синхронно (до 12 мс на сагиттальном при 256³).
+  var sliceRenderRaf = 0, sliceDirtyViews = null;
+  function scheduleSliceRender(v) {
+    if (!sliceDirtyViews) sliceDirtyViews = [];
+    if (sliceDirtyViews.indexOf(v) < 0) sliceDirtyViews.push(v);
+    if (!sliceRenderRaf) sliceRenderRaf = requestAnimationFrame(renderDirtySlices);
+  }
+  function renderDirtySlices() {
+    sliceRenderRaf = 0;
+    var list = sliceDirtyViews;
+    sliceDirtyViews = null;
+    if (!list) return;
+    for (var i = 0; i < list.length; i++) renderView(list[i]);
+  }
   function setSlice(v, newSlice) {
     newSlice = clamp(Math.round(newSlice), 0, v.maxSlice);
     if (newSlice === v.slice) return;
@@ -1780,7 +1865,7 @@ void main(){
     updateSliceLabel(v);
     var slider = $('slice-' + v.key);
     if (slider) { slider.value = newSlice; paintRange(slider); }
-    renderView(v);
+    scheduleSliceRender(v);
     scheduleAutosave(); // Ф3: положение срезов сохраняем
   }
 
@@ -1903,7 +1988,7 @@ void main(){
       if (val === view.slice) return;
       view.slice = val;
       updateSliceLabel(view);
-      renderView(view);
+      scheduleSliceRender(view); // Перф: как setSlice — один рендер на кадр, не на событие
       paintRange(slider);
     });
   });
@@ -1951,6 +2036,7 @@ void main(){
 
   function clearAll() {
     volLabels.fill(0);
+    if (volLabelsT) volLabelsT.fill(0); // Перф: копия для сагиттального
     anyData = false;
     usedVoxels = 0;
     // Ф2: вся история ссылается на старое содержимое — сбрасываем
@@ -3622,6 +3708,7 @@ void main(){
     }
     if (labels.length !== VW * VH * VD) return false;
     volLabels.set(labels);
+    rebuildTransposedFull(); // Перф: копия для сагиттального среза
     usedVoxels = countNonZero(labels);
     anyData = usedVoxels > 0;
     applySavedMeta(m);
