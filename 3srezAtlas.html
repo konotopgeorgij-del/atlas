@@ -351,6 +351,9 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     <button class="rail-btn" id="railLayout" type="button" title="Раскладка окон">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>
     </button>
+    <button class="rail-btn" id="railPerf" type="button" aria-pressed="false" title="Производительность 3D: черновые кадры при вращении, полный кадр после паузы">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M8.7 1.5L3.8 9h3.1l-1.1 5.5L11.7 7H8.4z"/></svg>
+    </button>
     <div class="rail-sep"></div>
     <button class="rail-btn" id="railTheme" type="button" title="Тема">
       <svg class="theme-ic-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
@@ -519,6 +522,9 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
         <button type="button" data-mode="0" aria-pressed="true">Поверхность</button>
         <button type="button" data-mode="1" aria-pressed="false">Объём (туман)</button>
       </div>
+      <div class="seg" id="perfSeg" role="group" aria-label="Режим производительности 3D">
+        <button type="button" id="perfBtn" aria-pressed="false" title="Черновые кадры (половина разрешения) при вращении/зуме — полный кадр после паузы. Выключено = всегда полное разрешение.">Производительность</button>
+      </div>
       <div class="field"><div class="top"><span>Плотность</span><span id="densVal">1.0</span></div>
         <input type="range" id="density" min="1" max="30" value="10" aria-label="Плотность тумана"></div>
       <div class="grid4" id="camPresets">
@@ -651,6 +657,43 @@ float volOcc(vec3 p){
   return step(0.5, volMat(lab).a);
 }
 
+// №3D: грубая сетка занятости — R8-текстура G³, G = ceil(uDim/4);
+// тексель = «в блоке 4³ вокселей есть хоть один с меткой ≠ 0».
+// Видимость материалов тут не учтена: занятый, но скрытый блок лишь
+// чуть замедляет марш (детальный сэмпл его отсеет) — зато сетка не
+// требует пересборки при переключении видимости.
+uniform sampler3D uGrid;
+uniform float uGridDim;
+
+float gridOcc(vec3 p){
+  // Багфикс: volLabel читает воксели с перевёрнутой Y (0.5 - p.y/...),
+  // а сетка CPU заполнена в порядке массива — без переворота Y шейдер
+  // проверял зеркальный блок, и на асимметричной модели луч прыгал
+  // сквозь занятые блоки (кубические дыры в 3D).
+  vec3 v = vec3(p.x + 0.5, 0.5 - p.y, p.z + 0.5) * uDim;
+  vec3 g = clamp(floor(v * 0.25), vec3(0.0), vec3(uGridDim - 1.0));
+  // Ф1: R8-тексель нормализован (байт 1 = 1/255) — восстанавливаем байт,
+  // иначе занятый блок (1/255 < 0.5) всегда считался пустым и луч его прыгал
+  return texelFetch(uGrid, ivec3(g), 0).r * 255.0;
+}
+
+// t выхода луча из блока 4³, содержащего точку p (p внутри блока)
+float blockExit(vec3 ro, vec3 rd, vec3 p){
+  // Багфикс: та же перевёрнутая Y, что и в gridOcc (см. volLabel)
+  vec3 v = clamp(vec3(p.x + 0.5, 0.5 - p.y, p.z + 0.5) * uDim, vec3(0.0), vec3(uDim));
+  vec3 g0 = floor(v * 0.25) * 4.0;      // начало блока в вокселях
+  vec3 bmin = g0 / uDim - 0.5;
+  vec3 bmax = (g0 + 4.0) / uDim - 0.5;
+  // Y перевёрнута: воксели [g0, g0+4] лежат в мире p.y ∈ [0.5-(g0+4)/uDim, 0.5-g0/uDim]
+  bmin.y = 0.5 - (g0.y + 4.0) / uDim;
+  bmax.y = 0.5 - g0.y / uDim;
+  vec3 inv = 1.0/(rd + vec3(1e-9));
+  vec3 a = (bmin-ro)*inv;
+  vec3 b = (bmax-ro)*inv;
+  vec3 hi = max(a,b);
+  return min(min(hi.x,hi.y),hi.z);
+}
+
 // Полный цвет поверхности: метка + LUT (только там, где нужен цвет)
 vec4 vol(vec3 p){
   float lab = volLabel(p);
@@ -718,16 +761,18 @@ void surfaceMode(vec2 frag, out vec3 col){
   float t0, t1;
   if(!boxHit(ro, rd, bmin, bmax, t0, t1)) return;
   float ts = max(t0, 0.0);
-  float len = t1 - ts;
   float dt = 1.0 / uDim;
-  int maxSteps = 768;
-  int steps = int(len / dt);
-  if(steps > maxSteps) steps = maxSteps;
-  for(int i = 0; i < 768; i++){
-    if(i >= steps) break;
-    float t = ts + float(i) * dt;
+  // №3D: марш с прыжками через пустые блоки 4³ — пустота обходится в ~4 раза
+  // дешевле, картинка совпадает с пошаговым маршем (прыжок только из блока,
+  // который гарантированно пуст целиком; уточнение поверхности не меняется)
+  float t = ts;
+  for(int i = 0; i < 2048; i++){
+    if(t > t1) break;
     vec3 p = ro + rd * t;
-    // Оптимизация: марш идёт по занятости (1 фетч для пустоты)
+    if(gridOcc(p) < 0.5){
+      t = blockExit(ro, rd, p) + 0.5 * dt; // сразу к входу в следующий блок
+      continue;
+    }
     if(volOcc(p) > 0.0){ // Ф1: занятость бинарная (метка≠0 и материал видим)
       float tlo = t - dt;
       float thi = t;
@@ -745,6 +790,7 @@ void surfaceMode(vec2 frag, out vec3 col){
       col += vec3(0.62,0.70,0.82)*lines(surfP, bmin, bmax)*0.12;
       return;
     }
+    t += dt;
   }
   col += vec3(0.62,0.70,0.82)*lines(ro + rd*ts, bmin, bmax)*0.45;
 }
@@ -759,21 +805,22 @@ void fogMode(vec2 frag, out vec3 col){
   float t0, t1;
   if(!boxHit(ro, rd, bmin, bmax, t0, t1)) return;
   float ts = max(t0, 0.0);
-  float len = t1 - ts;
   float dt = 0.5 / uDim;
-  int maxSteps = 1024;
-  int steps = int(len / dt);
-  if(steps > maxSteps) steps = maxSteps;
-  if(steps < 16) steps = 16;
   float jitter = fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715))));
   float tStart = ts + (jitter - 0.5) * dt;
   vec3 acc = vec3(0.0);
   float T = 1.0;
-  for(int i = 0; i < 1024; i++){
-    if(i >= steps) break;
-    float t = tStart + float(i) * dt;
+  // №3D: туман копится только в занятых вокселях — пустые блоки пропускаем
+  // целиком (вклад пустоты в интеграл нулевой), сэмплы внутри занятых участков
+  // идут с тем же шагом dt
+  float t = tStart;
+  for(int i = 0; i < 2048; i++){
+    if(t > t1) break;
     vec3 p = ro + rd * t;
-    // Оптимизация: пустой воксель — один фетч, LUT только для занятых
+    if(gridOcc(p) < 0.5){
+      t = blockExit(ro, rd, p) + 0.5 * dt;
+      continue;
+    }
     float lab = volLabel(p);
     if(lab > 0.5){ // Ф1: плотность тумана = занятость * uDensity
       vec4 c = volMat(lab);
@@ -787,6 +834,7 @@ void fogMode(vec2 frag, out vec3 col){
         if(T < 0.02) break;
       }
     }
+    t += dt;
   }
   col = acc + T*col;
   col += vec3(0.62,0.70,0.82)*lines(ro + rd*ts, bmin, uH)*0.45;
@@ -827,7 +875,7 @@ void main(){
   var prog, U;
   try {
     prog = mkProg(VS, FS);
-    U = locs(prog, ['uVol','uLut','uRes','uOrigin','uEye','uRight','uUp','uFwd','uH','uTanH','uMode','uDim','uDensity']);
+    U = locs(prog, ['uVol','uLut','uRes','uOrigin','uEye','uRight','uUp','uFwd','uH','uTanH','uMode','uDim','uDensity','uGrid','uGridDim']);
   } catch (err) {
     console.error(err);
     $('nogl').textContent = 'Не удалось запустить отрисовку на этом устройстве.';
@@ -868,6 +916,91 @@ void main(){
     // нулевого volLabels через texSubImage3D не нужна
     // Ф1: строки меток выровнены по 1 байту (по умолчанию GL ожидает 4)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    allocGrid();
+  }
+
+  /* ---------- №3D: грубая сетка занятости (блоки 4³ вокселей) ---------- */
+  var GRID_BS = 4;
+  var gridG = 1, gridLabels = null, gridTex = null;
+  function gridIndex(gx, gy, gz) { return (gz * gridG + gy) * gridG + gx; }
+  function allocGrid() {
+    gridG = Math.ceil(VW / GRID_BS);
+    gridLabels = new Uint8Array(gridG * gridG * gridG);
+    if (gridTex) { gl.deleteTexture(gridTex); gridTex = null; }
+    gridTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_3D, gridTex);
+    gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8, gridG, gridG, gridG);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+  }
+  // Полная пересборка (старт, смена разрешения, импорт, очистка) — один проход по меткам
+  function rebuildGridAll() {
+    gridLabels.fill(0);
+    var labels = volLabels;
+    for (var z = 0; z < VD; z++) {
+      var gz = (z / GRID_BS) | 0;
+      for (var y = 0; y < VH; y++) {
+        var rowBase = (z * VH + y) * VW;
+        var gRow = gridIndex(0, (y / GRID_BS) | 0, gz);
+        for (var xb = 0; xb < VW; xb += GRID_BS) {
+          var xe = Math.min(xb + GRID_BS, VW);
+          for (var x = xb; x < xe; x++) {
+            if (labels[rowBase + x]) { gridLabels[gRow + (xb / GRID_BS)] = 1; break; }
+          }
+        }
+      }
+    }
+    uploadGridAll();
+  }
+  function uploadGridAll() {
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_3D, gridTex);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, gridG, gridG, gridG, gl.RED, gl.UNSIGNED_BYTE, gridLabels);
+  }
+  // Пересчёт занятости блоков, накрытых боксом (кисть/ластик/undo — дёшево)
+  function rebuildGridBox(x0, y0, z0, x1, y1, z1) {
+    var gx0 = (x0 / GRID_BS) | 0, gx1 = (x1 / GRID_BS) | 0;
+    var gy0 = (y0 / GRID_BS) | 0, gy1 = (y1 / GRID_BS) | 0;
+    var gz0 = (z0 / GRID_BS) | 0, gz1 = (z1 / GRID_BS) | 0;
+    for (var gz = gz0; gz <= gz1; gz++) {
+      var zv0 = gz * GRID_BS, zv1 = Math.min(zv0 + GRID_BS, VD) - 1;
+      for (var gy = gy0; gy <= gy1; gy++) {
+        var yv0 = gy * GRID_BS, yv1 = Math.min(yv0 + GRID_BS, VH) - 1;
+        for (var gx = gx0; gx <= gx1; gx++) {
+          var xv0 = gx * GRID_BS, xv1 = Math.min(xv0 + GRID_BS, VW) - 1;
+          var occ = 0;
+          for (var z = zv0; z <= zv1 && !occ; z++) {
+            for (var y = yv0; y <= yv1 && !occ; y++) {
+              var base = (z * VH + y) * VW;
+              for (var x = xv0; x <= xv1; x++) {
+                if (volLabels[base + x]) { occ = 1; break; }
+              }
+            }
+          }
+          gridLabels[gridIndex(gx, gy, gz)] = occ;
+        }
+      }
+    }
+    uploadGridBox(gx0, gy0, gz0, gx1, gy1, gz1);
+  }
+  function uploadGridBox(gx0, gy0, gz0, gx1, gy1, gz1) {
+    var w = gx1 - gx0 + 1, h = gy1 - gy0 + 1, d = gz1 - gz0 + 1;
+    var tmp = new Uint8Array(w * h * d);
+    var ti = 0;
+    for (var gz = gz0; gz <= gz1; gz++) {
+      for (var gy = gy0; gy <= gy1; gy++) {
+        var src = gridIndex(gx0, gy, gz);
+        tmp.set(gridLabels.subarray(src, src + w), ti);
+        ti += w;
+      }
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_3D, gridTex);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, gx0, gy0, gz0, w, h, d, gl.RED, gl.UNSIGNED_BYTE, tmp);
   }
 
   /* ---------- Утилиты ---------- */
@@ -1554,6 +1687,10 @@ void main(){
     gl.bindTexture(gl.TEXTURE_3D, volTex);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, b.x0, b.y0, b.z0, w, h, layersThisFrame, gl.RED, gl.UNSIGNED_BYTE, temp);
 
+    // №3D: сетка занятости — пересчёт блоков только в загруженной части бокса
+    var zTop = b.z0 + layersThisFrame - 1;
+    rebuildGridBox(b.x0, b.y0, b.z0, b.x1, b.y1, zTop);
+
     if (layersThisFrame < d) {
       b.z0 += layersThisFrame;
     } else {
@@ -1820,6 +1957,7 @@ void main(){
     resetUndoHistory();
     gl.bindTexture(gl.TEXTURE_3D, volTex);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RED, gl.UNSIGNED_BYTE, volLabels);
+    rebuildGridAll(); // №3D: объём очищен — сетка пустая
     dirtyBox = null;
     clearOnionCaches(); // Ф4: содержимое всех срезов изменилось
     renderAllViews();
@@ -1856,6 +1994,11 @@ void main(){
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_3D, volTex);
     gl.uniform1i(U.uVol, 0);
+    // №3D: грубая сетка занятости — юнит 2
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_3D, gridTex);
+    gl.uniform1i(U.uGrid, 2);
+    gl.uniform1f(U.uGridDim, gridG);
     // Ф1: LUT материалов (цвет + видимость)
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, lutTex);
@@ -1904,14 +2047,55 @@ void main(){
       dirty3D = true; live = true;
     }
     if (dirty3D) { render3D(); dirty3D = false; } // №11: autosave — не каждый кадр, см. endPtr/zoomBy
+    // №3D-1: жест затих — один полный кадр поверх чернового.
+    // Багфикс: после отпускания мыши цикл раньше останавливался (live=false),
+    // не дождавшись draftUntil, и кадр навсегда оставался в полразрешения.
+    if (draft3D) live = true;
+    if (draft3D && now >= draftUntil) {
+      draft3D = false;
+      resize3D();
+      dirty3D = true;
+      live = true;
+    }
     if (live) raf3D = requestAnimationFrame(tick3D);
   }
 
-  function resize3D() {
+  // №3D-1: черновой кадр во время жеста (половина разрешения), полный — после паузы.
+  // Включается только тумблером «Производительность» (по умолчанию выключен —
+  // всегда полное разрешение: «шакальность» при движении не всем нравится).
+  var draft3D = false, draftUntil = 0;
+  var perfMode = false;
+  try { perfMode = localStorage.getItem('perfMode') === '1'; } catch (e) {}
+  function poke3D() {
+    if (!perfMode) return; // тумблер выключен — черновых кадров нет
+    draftUntil = performance.now() + 160;
+    if (!draft3D) { draft3D = true; resize3D(); invalidate3D(); }
+  }
+  function applyPerfBtn() {
+    $('perfBtn').setAttribute('aria-pressed', perfMode ? 'true' : 'false');
+    $('railPerf').setAttribute('aria-pressed', perfMode ? 'true' : 'false');
+    $('railPerf').classList.toggle('active', perfMode); // подсветка в свёрнутой панели
+  }
+  function togglePerf() {
+    perfMode = !perfMode;
+    try { localStorage.setItem('perfMode', perfMode ? '1' : '0'); } catch (e) {}
+    applyPerfBtn();
+    if (!perfMode && draft3D) { // выключили посреди жеста — сразу полный кадр
+      draft3D = false;
+      resize3D();
+      dirty3D = true;
+    }
+  }
+  $('perfBtn').addEventListener('click', togglePerf);
+  $('railPerf').addEventListener('click', togglePerf);
+  applyPerfBtn();
+
+  function resize3D(scale) {
     var r = $('vp3dBody').getBoundingClientRect();
     var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-    var w = Math.max(2, Math.round(r.width * dpr));
-    var h = Math.max(2, Math.round(r.height * dpr));
+    var k = draft3D ? 0.5 : (scale || 1);
+    var w = Math.max(2, Math.round(r.width * dpr * k));
+    var h = Math.max(2, Math.round(r.height * dpr * k));
     if (glCanvas.width !== w || glCanvas.height !== h) {
       glCanvas.width = w;
       glCanvas.height = h;
@@ -1942,10 +2126,12 @@ void main(){
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     camTween = null;
     if (ptrs.size === 2) pinchD = pdist();
+    poke3D(); // №3D-1
   });
   glCanvas.addEventListener('pointermove', function (e) {
     var p = ptrs.get(e.pointerId);
     if (!p) return;
+    poke3D(); // №3D-1
     if (ptrs.size === 1) {
       cam.yaw -= (e.clientX - p.x) * 0.008;
       cam.pitch += (e.clientY - p.y) * 0.008;
@@ -1970,6 +2156,7 @@ void main(){
   glCanvas.addEventListener('wheel', function (e) {
     e.preventDefault();
     zoomBy(Math.exp(e.deltaY * 0.0012));
+    poke3D(); // №3D-1
   }, { passive: false });
   glCanvas.addEventListener('dblclick', function () {
     tweenCam({ yaw: 0.55, pitch: 0.2, zoom: 0.88, roll: 0 });
@@ -1986,6 +2173,7 @@ void main(){
       },
       t0: performance.now(), dur: 650
     };
+    poke3D(); // №3D-1
     invalidate3D();
   }
 
@@ -3440,6 +3628,7 @@ void main(){
     // GPU целиком: объём и LUT
     gl.bindTexture(gl.TEXTURE_3D, volTex);
     gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RED, gl.UNSIGNED_BYTE, volLabels);
+    rebuildGridAll(); // №3D: объём заменён целиком — сетка заново
     clearOnionCaches(); // Ф4: объём заменён целиком
     refreshMaterialList();
     renderAllViews();
