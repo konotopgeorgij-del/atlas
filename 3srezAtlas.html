@@ -202,8 +202,8 @@ body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 var(--f-ui);pa
   :root:not([data-theme]) .theme-ic-sun{display:block}
 }
 
-/* Дизайн: вертикальная панель-рейка в свёрнутом режиме.
-   Окна оставляют под неё место (margin-right), не залезают под кнопку. */
+/* Дизайн: вертикальная панель-рейка в свёрнутом режиме. Место под неё
+   резервирует грид .app (body.panel-hidden .app — см. сетку раскладки). */
 .mini-rail{
   position:fixed;top:16px;right:16px;bottom:16px;width:48px;z-index:40;
   display:none;flex-direction:column;align-items:center;gap:8px;
@@ -211,7 +211,6 @@ body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 var(--f-ui);pa
   border:1px solid var(--line);border-radius:8px;background:var(--panel);
 }
 body.panel-hidden .mini-rail{display:flex}
-body.panel-hidden .workspace{margin-right:60px}
 .rail-btn{
   width:34px;height:34px;border:1px solid transparent;border-radius:6px;
   background:transparent;color:var(--muted);cursor:pointer;
@@ -319,7 +318,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 @media (min-width:900px){
   body{height:100%}
   .app{grid-template-columns:minmax(0,1fr) 320px;height:100%}
-  body.panel-hidden .app{grid-template-columns:minmax(0,1fr)} /* окна занимают всё */
+  body.panel-hidden .app{grid-template-columns:minmax(0,1fr) 60px} /* №16: трек под мини-рейку вместо margin-hack */
 }
 @media (max-width:899px){
   .workspace{grid-template-columns:1fr;grid-template-rows:repeat(4, minmax(240px, 45vh))}
@@ -360,10 +359,10 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   </div>
   <div class="workspace">
     <div class="vp-tabs" id="vpTabs" role="tablist" aria-label="Выбор окна">
-      <button type="button" class="vp-tab" data-view="axial">Аксиальный</button>
-      <button type="button" class="vp-tab" data-view="sagittal">Сагиттальный</button>
-      <button type="button" class="vp-tab" data-view="frontal">Фронтальный</button>
-      <button type="button" class="vp-tab" data-view="3d">3D</button>
+      <button type="button" class="vp-tab" id="tab-axial" data-view="axial">Аксиальный</button>
+      <button type="button" class="vp-tab" id="tab-sagittal" data-view="sagittal">Сагиттальный</button>
+      <button type="button" class="vp-tab" id="tab-frontal" data-view="frontal">Фронтальный</button>
+      <button type="button" class="vp-tab" id="tab-3d" data-view="3d">3D</button>
     </div>
     <div class="viewport" id="vp-axial">
       <div class="vp-head"><span>Аксиальная</span><span class="vp-info" id="axialInfo">Y=0 / 0</span></div>
@@ -591,6 +590,16 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
   var VW = 256, VH = 256, VD = 256;
   var MAX_RES = Math.min(1024, MAX_TEX_3D);
   var MEM_LIMIT_BYTES = 1024 * 1024 * 1024; // 1 ГБ
+  // №12: 4K (1024³ ≈ 2 ГБ CPU+GPU) — только крепкий десктоп; на мобильных
+  // система убьёт вкладку, на iOS не поместится и в IndexedDB
+  var K4_ALLOWED = (function () {
+    if (/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) return false;
+    var dm = navigator.deviceMemory; // Chrome/Android ≈ ГБ ОЗУ; Safari не сообщает
+    return dm ? dm >= 8 : true;
+  })();
+  function memLimitFor(n) {
+    return (n > 768 && K4_ALLOWED) ? 2.6 * 1024 * 1024 * 1024 : MEM_LIMIT_BYTES;
+  }
 
   var RES_PRESETS = {
     mini:     { N: 128  },
@@ -831,6 +840,11 @@ void main(){
   var volLabels = null; // Ф1: 1 байт на воксель = ID материала, 0 = пусто
   var volTex = null;
   var anyData = false;
+  var usedVoxels = 0; // живых вокселей: кисть +, ластик/undo −, anyData = (usedVoxels > 0)
+  function countNonZero(arr) {
+    for (var i = 0, n = 0; i < arr.length; i++) if (arr[i]) n++;
+    return n;
+  }
 
   function allocVolume() {
     // K5/Ф1: сначала освобождаем старую ссылку, чтобы старый объём
@@ -838,6 +852,7 @@ void main(){
     volLabels = null;
     volLabels = new Uint8Array(VW * VH * VD); // Ф1: вместо RGBA — метки (в 4 раза меньше)
     anyData = false;
+    usedVoxels = 0;
     if (volTex) { gl.deleteTexture(volTex); volTex = null; }
     volTex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
@@ -887,6 +902,8 @@ void main(){
   ];
   var matById = [];
   MATERIALS.forEach(function (m) { matById[m.id] = m; });
+  // №6: rgb парсится один раз на материал (сменить цвет можно только загрузкой проекта)
+  MATERIALS.forEach(function (m) { m.rgb = parseHex(m.color); });
   var activeMaterialId = 1; // рисуем этим материалом (выбор в панели)
 
   // CPU-палитра метка → упакованный RGBA (запись пикселя одним Uint32).
@@ -910,15 +927,8 @@ void main(){
     pal32.fill(0); pal32L.fill(0); pal32D.fill(0);
     for (var i = 0; i < MATERIALS.length; i++) {
       var m = MATERIALS[i];
-      var c = parseHex(m.color);
       var id = m.id;
-      pal32[id] = m.visible ? packRGBA(c[0], c[1], c[2], 255) : 0;
-      // светлый: смесь с белым 55%, тёмный: затемнение в 2 раза
-      pal32L[id] = packRGBA(
-        Math.round(c[0] + (255 - c[0]) * 0.55),
-        Math.round(c[1] + (255 - c[1]) * 0.55),
-        Math.round(c[2] + (255 - c[2]) * 0.55), 255);
-      pal32D[id] = packRGBA(c[0] >> 1, c[1] >> 1, c[2] >> 1, 255);
+      paintMaterialEntries(id);
     }
   }
 
@@ -926,18 +936,28 @@ void main(){
   var lutTex = null;
   var lutData = new Uint8Array(256 * 4);
 
+  // №5: запись всех записей одного материала (CPU-палитра + строка LUT) —
+  // точечное обновление вместо пересборки всего LUT
+  function paintMaterialEntries(id) {
+    var m = matById[id];
+    var c = m.rgb;
+    pal32[id] = m.visible ? packRGBA(c[0], c[1], c[2], 255) : 0;
+    // светлый: смесь с белым 55%, тёмный: затемнение в 2 раза
+    pal32L[id] = packRGBA(
+      Math.round(c[0] + (255 - c[0]) * 0.55),
+      Math.round(c[1] + (255 - c[1]) * 0.55),
+      Math.round(c[2] + (255 - c[2]) * 0.55), 255);
+    pal32D[id] = packRGBA(c[0] >> 1, c[1] >> 1, c[2] >> 1, 255);
+    var o = id * 4;
+    lutData[o] = c[0]; lutData[o+1] = c[1]; lutData[o+2] = c[2];
+    lutData[o+3] = m.visible ? 255 : 0;
+  }
+
   function rebuildLutData() {
     lutData.fill(0);
     rebuildPaletteArrays();
     // Ф4: цвета/видимость материалов изменились — все силуэты устарели
     clearOnionCaches();
-    for (var i = 0; i < MATERIALS.length; i++) {
-      var m = MATERIALS[i];
-      var c = parseHex(m.color);
-      var o = m.id * 4;
-      lutData[o] = c[0]; lutData[o+1] = c[1]; lutData[o+2] = c[2];
-      lutData[o+3] = m.visible ? 255 : 0;
-    }
   }
 
   function createLutTexture() {
@@ -956,7 +976,8 @@ void main(){
 
   // Смена видимости/цвета одного материала: один пиксель LUT, объём не трогаем
   function updateLutPixel(id) {
-    rebuildLutData();
+    paintMaterialEntries(id);
+    clearOnionCaches(); // видимость влияет на силуэты
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, lutTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, id, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE,
@@ -1081,11 +1102,7 @@ void main(){
   var ONION_CACHE_BYTES = 32 * 1024 * 1024;
 
   // Индекс среза ограничен осью вида: frontal = Z, sagittal = X, axial = Y
-  function onionAxisMax(v) {
-    if (v.key === 'frontal') return VD - 1;
-    if (v.key === 'sagittal') return VW - 1;
-    return VH - 1;
-  }
+  // №7: onionAxisMax(v) удалён — совпадал с v.maxSlice (см. setupViewDimensions)
 
   // Силуэт среза sliceIdx: занятые и видимые воксели окрашиваются оттенком
   // СВОЕГО материала (light/dark), остальные прозрачны.
@@ -1168,7 +1185,7 @@ void main(){
   }
 
   function drawOnionSkin(v) {
-    var maxI = onionAxisMax(v);
+    var maxI = v.maxSlice; // №7
     var ctx = v.ctx;
     for (var d = onionSkin.depth; d >= 1; d--) {
       var w = onionSkin.opacity * (onionSkin.depth + 1 - d) / (onionSkin.depth + 1);
@@ -1336,7 +1353,22 @@ void main(){
     updateUndoButtons();
   }
 
+  // №3: занятость внутри бокса текущего объёма (для пересчёта usedVoxels при undo)
+  function countBoxNonZero(b) {
+    var n = 0;
+    for (var z = b.z0; z <= b.z1; z++) {
+      for (var y = b.y0; y <= b.y1; y++) {
+        var base = (z * VH + y) * VW;
+        n += countNonZero(volLabels.subarray(base + b.x0, base + b.x1 + 1));
+      }
+    }
+    return n;
+  }
+
   function applyUndoEntry(e, data, toRedo, fromRedo) {
+    // №3: счётчик занятых вокселей — разница «до» и «после» по боксу
+    usedVoxels += countNonZero(data) - countBoxNonZero(e.box);
+    anyData = usedVoxels > 0;
     copyBoxIntoVol(data, e.box, e.w, e.h);
     expandDirty(e.box.x0, e.box.y0, e.box.z0, e.box.x1, e.box.y1, e.box.z1);
     renderDirtyViews();
@@ -1456,12 +1488,14 @@ void main(){
       if (write) {
         painted++;
         strokeChanged = true;
+        // №3: точный счётчик занятых вокселей (ластик тоже честно уменьшает)
+        usedVoxels += isEraser ? -1 : (cur === 0 ? 1 : 0);
       }
     }
 
     if (painted > 0) {
       expandDirty(xMin, yMin, zMin, xMax, yMax, zMax);
-      if (!isEraser) anyData = true;
+      anyData = usedVoxels > 0;
     }
     return painted;
   }
@@ -1771,6 +1805,8 @@ void main(){
     }
     // Ф2: очистка среза как undo-запись («после» = нули)
     var after = new Uint8Array(before.length); // нули
+    usedVoxels -= countNonZero(before);
+    anyData = usedVoxels > 0;
     pushUndoEntry({ x0: bx0, y0: by0, z0: bz0, x1: bx1, y1: by1, z1: bz1 }, before, bw, bh, after);
     renderDirtyViews(); // бокс уже расширен — остальное не изменилось
     scheduleFrame();
@@ -1779,6 +1815,7 @@ void main(){
   function clearAll() {
     volLabels.fill(0);
     anyData = false;
+    usedVoxels = 0;
     // Ф2: вся история ссылается на старое содержимое — сбрасываем
     resetUndoHistory();
     gl.bindTexture(gl.TEXTURE_3D, volTex);
@@ -1863,10 +1900,10 @@ void main(){
       cam.pitch = camTween.from.pitch + (camTween.to.pitch - camTween.from.pitch) * e;
       cam.zoom = camTween.from.zoom + (camTween.to.zoom - camTween.from.zoom) * e;
       cam.roll = camTween.from.roll + (camTween.to.roll - camTween.from.roll) * e;
-      if (k >= 1) camTween = null;
+      if (k >= 1) { camTween = null; scheduleAutosave(); } // №11: один раз по завершении твина
       dirty3D = true; live = true;
     }
-    if (dirty3D) { render3D(); dirty3D = false; scheduleAutosave(); } // Ф3: камера/вид тоже сохраняем
+    if (dirty3D) { render3D(); dirty3D = false; } // №11: autosave — не каждый кадр, см. endPtr/zoomBy
     if (live) raf3D = requestAnimationFrame(tick3D);
   }
 
@@ -1898,7 +1935,7 @@ void main(){
     var p = Array.from(ptrs.values());
     return Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
   }
-  function zoomBy(f) { cam.zoom = clamp(cam.zoom * f, 0.05, 3); camTween = null; invalidate3D(); }
+  function zoomBy(f) { cam.zoom = clamp(cam.zoom * f, 0.05, 3); camTween = null; invalidate3D(); scheduleAutosave(); } // №11 (дебаунс)
 
   glCanvas.addEventListener('pointerdown', function (e) {
     glCanvas.setPointerCapture(e.pointerId);
@@ -1922,7 +1959,12 @@ void main(){
     }
     invalidate3D();
   });
-  function endPtr(e) { ptrs.delete(e.pointerId); pinchD = 0; }
+  function endPtr(e) {
+    var had = ptrs.size > 0;
+    ptrs.delete(e.pointerId);
+    pinchD = 0;
+    if (had) scheduleAutosave(); // №11: камера менялась — сохраняем по факту жеста
+  }
   glCanvas.addEventListener('pointerup', endPtr);
   glCanvas.addEventListener('pointercancel', endPtr);
   glCanvas.addEventListener('wheel', function (e) {
@@ -2146,7 +2188,7 @@ void main(){
     if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
     else delete document.documentElement.dataset.theme; // auto — по системной
     var name = t === 'light' ? 'светлая' : t === 'dark' ? 'тёмная' : 'системная';
-    var next = t === 'dark' ? 'светлая' : 'тёмная';
+    var next = t === 'auto' ? 'светлая' : t === 'light' ? 'тёмная' : 'системная';
     var title = 'Тема: ' + name + ' (клик — ' + next + ')';
     $('themeToggle').title = title;
     $('railTheme').title = title;
@@ -2154,11 +2196,10 @@ void main(){
   function getTheme() {
     try { return localStorage.getItem(THEME_KEY) || 'auto'; } catch (err) { return 'auto'; }
   }
+  // №14: полный цикл — системная → светлая → тёмная → системная
   function cycleTheme() {
     var cur = getTheme();
-    var sysLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-    var effective = (cur === 'light' || cur === 'dark') ? cur : (sysLight ? 'light' : 'dark');
-    var next = effective === 'dark' ? 'light' : 'dark';
+    var next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto';
     try { localStorage.setItem(THEME_KEY, next); } catch (err) {}
     applyTheme(next);
   }
@@ -2192,6 +2233,10 @@ void main(){
   }
   $('fileMenuBtn').addEventListener('click', function () { toggleMenu(this, $('fileMenu')); });
   $('resMenuBtn').addEventListener('click', function () { toggleMenu(this, $('resMenu')); });
+  // №17: aria-controls у кнопок меню
+  $('fileMenuBtn').setAttribute('aria-controls', 'fileMenu');
+  $('resMenuBtn').setAttribute('aria-controls', 'resMenu');
+  $('railLayout').setAttribute('aria-controls', 'layoutMenu');
   // Клик по кнопке внутри меню закрывает его (select/slider — нет)
   [ $('fileMenu'), $('resMenu'), $('layoutMenu') ].forEach(function (m) {
     m.addEventListener('click', function (e) {
@@ -2228,17 +2273,35 @@ void main(){
       var v = views[k];
       if (!v.vpEl) v.vpEl = v.canvas.closest('.viewport');
       v.vpEl.classList.toggle('visible', !single || k === singleView);
+      // №15: в режиме вкладок видимому окну — роль tabpanel
+      if (single && k === singleView) {
+        v.vpEl.setAttribute('role', 'tabpanel');
+        v.vpEl.setAttribute('aria-labelledby', 'tab-' + k);
+      } else {
+        v.vpEl.removeAttribute('role');
+        v.vpEl.removeAttribute('aria-labelledby');
+      }
     }
-    $('vp-3d').classList.toggle('visible', !single || singleView === '3d');
+    var vp3d = $('vp-3d');
+    vp3d.classList.toggle('visible', !single || singleView === '3d');
+    if (single && singleView === '3d') {
+      vp3d.setAttribute('role', 'tabpanel');
+      vp3d.setAttribute('aria-labelledby', 'tab-3d');
+    } else {
+      vp3d.removeAttribute('role');
+      vp3d.removeAttribute('aria-labelledby');
+    }
     document.querySelectorAll('.vp-tab').forEach(function (t) {
       t.classList.toggle('active', single && t.dataset.view === singleView);
+      t.setAttribute('aria-selected', String(single && t.dataset.view === singleView)); // №15
     });
     document.querySelectorAll('#layoutSeg button').forEach(function (b) {
       b.setAttribute('aria-pressed', String(b.dataset.layout === layoutMode));
     });
     resize3D();
     layoutAll();
-    renderAllViews();
+    // №9: renderAllViews не нужен — layoutAll меняет только CSS-размеры,
+    // backing store канвасов неизменен (на старте рендер был до applyLayout)
     invalidate3D();
   }
   document.querySelectorAll('#layoutSeg button').forEach(function (b) {
@@ -2500,7 +2563,7 @@ void main(){
       ];
       lutLines.push('0\tfon\t0\t0\t0\t0');
       MATERIALS.forEach(function (m) {
-        var c = parseHex(m.color);
+        var c = m.rgb; // №6: кэш
         lutLines.push(m.id + '\t' + translit(m.name) + '\t' + c[0] + '\t' + c[1] + '\t' + c[2] + '\t255');
       });
       var lutBlob = new Blob([lutLines.join('\n') + '\n'], { type: 'text/plain' });
@@ -2862,6 +2925,10 @@ void main(){
         alert('Размер сцены N=' + scene.N + ' недопустим (32…' + MAX_RES + ').');
         return;
       }
+      if (N > 768 && !K4_ALLOWED) { // №12: 1024³ не потянет это устройство
+        alert('Сцена N=' + N + ' слишком велика для этого устройства (нужно 4K-разрешение).');
+        return;
+      }
       var objects = scene.objects;
       if (!Array.isArray(objects) || !objects.length) {
         alert('В сцене нет объектов (objects).');
@@ -3035,6 +3102,11 @@ void main(){
     }
   }
 
+  // TODO(улучшение, не срочно): экспорт сцены — эллипсоидная аппроксимация, обратный
+  // импорт лишь приблизителен (узнаваемо, но не чисто; мелкие детали → «бусины»,
+  // JSON заметно толстеет). Это приемлемо: экспорт — вспомогательный путь для
+  // обмена с ИИ и тестов формата, основное — импорт сцен от ИИ. Если когда-нибудь
+  // понадобится точный round-trip — хранить воксели/меш, а не примитивы.
   function exportSceneFile() {
     try {
       if (!anyData) { alert('Объём пуст — экспортировать нечего.'); return; }
@@ -3126,6 +3198,15 @@ void main(){
   paintRange(elN);
   updateResMemory();
 
+  // №12: пресет 4K виден, только если устройство его потянет
+  (function () {
+    var opt = document.querySelector('#resPreset option[value="k4"]');
+    if (opt && !K4_ALLOWED) {
+      opt.disabled = true;
+      opt.textContent = '4K · 1024 × 1024 × 1024 (недоступно на устройстве)';
+    }
+  })();
+
   $('resPreset').addEventListener('change', function () {
     var key = this.value;
     if (!key) return;
@@ -3143,9 +3224,9 @@ void main(){
     if (newN === VW) return;
 
     // Ф1: метки R8 живут в двух копиях (CPU + GPU) — 2 байта на воксель;
-    // 768³ (~0,9 ГБ) проходит, 1024³ (~2 ГБ) отклоняется
+    // 768³ (~0,9 ГБ) проходит, 1024³ (~2 ГБ) — только при K4_ALLOWED (№12)
     var bytes = newN * newN * newN * 2;
-    if (bytes > MEM_LIMIT_BYTES) {
+    if (bytes > memLimitFor(newN)) {
       alert('Слишком большой объём: ' + fmtMB(bytes) + '. Уменьшите разрешение.');
       return;
     }
@@ -3291,7 +3372,7 @@ void main(){
       var t = matById[s.id];
       if (!t) return;
       if (typeof s.name === 'string') t.name = s.name;
-      if (typeof s.color === 'string') t.color = s.color;
+      if (typeof s.color === 'string') { t.color = s.color; t.rgb = parseHex(s.color); } // №6
       t.visible = !!s.visible;
     });
     rebuildLutData();
@@ -3332,7 +3413,7 @@ void main(){
     if (!m || !labels || !m.N) return false;
     // другая сетка: аллоцируем под сохранённую, если она допустима
     if (m.N !== VW) {
-      if (m.N > MAX_RES || m.N < 32) return false;
+      if (m.N > MAX_RES || m.N < 32 || (m.N > 768 && !K4_ALLOWED)) return false; // №12
       VW = VH = VD = m.N;
       allocVolume();
       for (var key in views) {
@@ -3353,6 +3434,8 @@ void main(){
     }
     if (labels.length !== VW * VH * VD) return false;
     volLabels.set(labels);
+    usedVoxels = countNonZero(labels);
+    anyData = usedVoxels > 0;
     applySavedMeta(m);
     // GPU целиком: объём и LUT
     gl.bindTexture(gl.TEXTURE_3D, volTex);
