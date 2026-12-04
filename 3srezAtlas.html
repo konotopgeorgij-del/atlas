@@ -4043,13 +4043,49 @@ void main(){
 
   $('exportScene').addEventListener('click', exportSceneFile);
   $('importScene').addEventListener('click', function () { $('sceneFile').click(); });
+  // Толерантный парсер: JSON.parse, при неудаче — восстановление обрезанного ответа
+  // (ИИ часто упирается в лимит токенов и файл кончается посреди массива objects).
+  function tryParseSceneJson(txt) {
+    try { return { scene: JSON.parse(txt), repaired: false, kept: null }; } catch (e) { /* дальше чиним */ }
+    var cut = txt.lastIndexOf('}');
+    for (var tries = 0; tries < 60 && cut > 0; tries++, cut = txt.lastIndexOf('}', cut - 1)) {
+      var head = txt.slice(0, cut + 1);
+      // баланс скобок с учётом строк
+      var stack = [], inStr = false, esc = false, ok = true;
+      for (var i = 0; i < head.length; i++) {
+        var ch = head[i];
+        if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+        if (ch === '"') inStr = true;
+        else if (ch === '{' || ch === '[') stack.push(ch);
+        else if (ch === '}' || ch === ']') { if (!stack.length || stack[stack.length - 1] !== (ch === '}' ? '{' : '[')) { ok = false; break; } stack.pop(); }
+      }
+      if (!ok || inStr || esc) continue;
+      head = head.replace(/,\s*$/, '');
+      var tail = '';
+      for (var j = stack.length - 1; j >= 0; j--) tail += (stack[j] === '{' ? '}' : ']');
+      try {
+        var scene = JSON.parse(head + tail);
+        if (scene && Array.isArray(scene.objects) && scene.objects.length) {
+          return { scene: scene, repaired: true, kept: scene.objects.length };
+        }
+      } catch (e2) { /* режем дальше */ }
+    }
+    return null;
+  }
   $('sceneFile').addEventListener('change', function () {
     var f = this.files && this.files[0];
     this.value = '';
     if (!f) return;
     f.text().then(function (txt) {
-      var scene = JSON.parse(txt); // ошибка парсинга — поймается ниже
-      applyScene(scene, f.name);
+      var parsed = tryParseSceneJson(txt);
+      if (!parsed) throw new Error('JSON некорректен и не поддаётся восстановлению');
+      if (parsed.repaired) {
+        console.log('[scene] JSON был обрезан, восстановлено объектов: ' + parsed.kept);
+        applyScene(parsed.scene, f.name);
+        alert('JSON был обрезан (лимит токенов ИИ?) — восстановлено ' + parsed.kept + ' объектов. Сцена неполная, проверьте структуру.');
+      } else {
+        applyScene(parsed.scene, f.name);
+      }
     }).catch(function (err) {
       console.error('[scene] ошибка чтения', err);
       alert('Не удалось прочитать JSON: ' + (err && err.message ? err.message : err));
