@@ -247,6 +247,8 @@ body.panel-hidden .panel{display:none}
 .mat-vis{flex:none;cursor:pointer}
 .mat-row.child{border-left:2px solid var(--line-2)}
 .mat-branch{flex:none;width:10px;text-align:right;font-size:11px;color:var(--muted)}
+.mat-caret{flex:none;width:12px;font-size:10px;color:var(--muted);cursor:pointer;user-select:none}
+.mat-caret:hover{color:var(--fg)}
 .mat-row .mat-edit-btn{flex:none;font-size:11px;padding:1px 7px;opacity:.7}
 .mat-row .mat-edit-btn:hover{opacity:1}
 .mat-edit{display:none;flex-wrap:wrap;gap:5px;align-items:center;padding:5px 6px 7px 26px;margin:-2px 0 2px;border-left:2px solid var(--accent)}
@@ -1097,6 +1099,11 @@ void main(){
     { id: 12, name: 'Хрящ',                         color: '#8FB8D8', visible: true },
     { id: 13, name: 'Лимфа',                        color: '#A8D878', visible: true }
   ];
+  // Стоковая палитра: снимок для возврата при новом проекте / очистке сцены
+  // (иначе свои материалы прошлого проекта протекают в новый)
+  var STOCK_MATERIALS = MATERIALS.map(function (m) {
+    return { id: m.id, name: m.name, color: m.color };
+  });
   var matById = [];
   MATERIALS.forEach(function (m) { matById[m.id] = m; });
   // №6: rgb парсится один раз на материал (сменить цвет можно только загрузкой проекта)
@@ -2345,13 +2352,51 @@ void main(){
 
   function refreshMaterialList() {
     matList.innerHTML = '';
-    materialTreeOrder().forEach(function (m) {
+    // Порядок отображения: дерево; поддеревья свёрнутых групп не показываем
+    var order = [];
+    var emitMat = function (m) {
+      order.push(m);
+      if (!collapsedGroups[m.id]) {
+        MATERIALS.forEach(function (c) { if (c.parent === m.id) emitMat(c); });
+      }
+    };
+    MATERIALS.forEach(function (m) { if (!m.parent || !matById[m.parent]) emitMat(m); });
+    // сироты (parent не существует) и циклы — в конец; но если вся цепочка
+    // предков свёрнута, материал остаётся скрытым
+    MATERIALS.forEach(function (m) {
+      if (order.indexOf(m) >= 0) return;
+      var p = m.parent, hidden = false, guard = 0;
+      while (p && guard++ < 255) {
+        if (collapsedGroups[p]) { hidden = true; break; }
+        var pm = matById[p];
+        p = pm ? pm.parent : null;
+      }
+      if (!hidden) order.push(m);
+    });
+
+    order.forEach(function (m) {
       var depth = materialDepth(m);
       var row = document.createElement('div');
       row.className = 'mat-row' + (m.id === activeMaterialId ? ' active' : '') + (depth > 0 ? ' child' : '');
       row.setAttribute('role', 'option');
       row.title = 'Клик — рисовать этим материалом';
       row.style.marginLeft = (depth * 16) + 'px';
+
+      // ▸/▾ у групповых материалов: свернуть/развернуть подтипы
+      if (hasMaterialChildren(m.id)) {
+        var caret = document.createElement('span');
+        caret.className = 'mat-caret';
+        caret.textContent = collapsedGroups[m.id] ? '▸' : '▾';
+        caret.title = 'Свернуть/развернуть подтипы';
+        caret.addEventListener('click', function (e) {
+          e.stopPropagation();
+          if (collapsedGroups[m.id]) delete collapsedGroups[m.id];
+          else collapsedGroups[m.id] = true;
+          saveMatCollapsed();
+          refreshMaterialList();
+        });
+        row.appendChild(caret);
+      }
 
       // ветка дерева: └ для подтипа
       if (depth > 0) {
@@ -2475,9 +2520,37 @@ void main(){
   /* ---------- Подтипы материалов: свои материалы и группы ---------- */
   var CUSTOM_COLOR_CYCLE = ['#7BC4A2', '#C9A0DC', '#E8A04C', '#8FB8D8', '#D8D878', '#DC8CC0', '#9AD0C2', '#C47B7B'];
 
+  // Свёрнутые ветки дерева материалов (персист в localStorage)
+  var collapsedGroups = {};
+  try {
+    (JSON.parse(localStorage.getItem('3srez_matCollapsed') || '[]')).forEach(function (id) { collapsedGroups[id] = true; });
+  } catch (e) {}
+  function saveMatCollapsed() {
+    try { localStorage.setItem('3srez_matCollapsed', JSON.stringify(Object.keys(collapsedGroups).map(Number))); } catch (e) {}
+  }
+
   function freeMaterialId() {
     for (var id = 14; id <= 255; id++) if (!matById[id]) return id;
     return 0;
+  }
+
+  // Сброс списка материалов к стоковым 13 пресетам: свои материалы (14–255)
+  // удаляются, пресетам возвращаются стоковые имена/цвета. Вызывается при
+  // новом проекте (.3srez), импорте JSON-сцены и «Очистить весь объём» —
+  // иначе материалы прошлого проекта (и занятые ими id) протекают в новый.
+  function resetMaterialsToStock() {
+    MATERIALS = STOCK_MATERIALS.map(function (s) {
+      return { id: s.id, name: s.name, color: s.color, visible: true, parent: null, rgb: parseHex(s.color) };
+    });
+    matById = [];
+    MATERIALS.forEach(function (m) { matById[m.id] = m; });
+    collapsedGroups = {}; // ветки дерева стоковых материалов все развёрнуты
+    saveMatCollapsed();
+    activeMaterialId = 1;
+    // rebuildLutData внутри: pal32/lutData обнуляются и заполняются заново
+    // только 13 пресетами — записи удалённых своих материалов уходят сами
+    uploadFullLut();
+    refreshMaterialList();
   }
 
   function hasMaterialChildren(id) {
@@ -2932,6 +3005,7 @@ void main(){
   $('clearAll').addEventListener('click', function () {
     if (anyData && !confirm('Очистить весь объём?')) return;
     clearAll();
+    resetMaterialsToStock(); // чистая сцена = стоковые материалы
   });
 
   /* ---------- Ф2: кнопки и состояние undo/redo ---------- */
@@ -3578,10 +3652,14 @@ void main(){
       }
       if (objects.length > SCENE_MAX_OBJECTS) objects = objects.slice(0, SCENE_MAX_OBJECTS);
       // Палитра сцены: переименование/перекраска пресетов, создание своих
-      // материалов (id 14–255), ремап занятых id
+      // материалов (id 14–255), ремап занятых id.
+      // Сначала — сброс к стоковым 13: новый файл = новый проект, свои
+      // материалы прошлой сцены (и занятые ими id) сюда протекать не должны.
+      var warnings = [];
+      resetMaterialsToStock();
       var remap = importScenePalette(scene.palette, warnings);
       var labels = new Uint8Array(N * N * N);
-      var painted = 0, warnings = [];
+      var painted = 0;
       for (var i = 0; i < objects.length; i++) {
         try {
           var o = objects[i] || {};
@@ -3599,7 +3677,20 @@ void main(){
             onlyMat = om;
           }
           var cnt = 0;
-          if (o.op === 'sphere' || o.op === 'ellipsoid') cnt = scenePaintEllipsoid(labels, N, o, mat, erase, onlyMat);
+          if (o.op === 'sphere' || o.op === 'ellipsoid') {
+            cnt = scenePaintEllipsoid(labels, N, o, mat, erase, onlyMat);
+            var vr = sceneRadii(o);
+            var vrMax = Math.max(vr[0], vr[1], vr[2]);
+            if (!erase && (mat === 7 || mat === 8 || mat === 9)) {
+              // страховка: сосуды — трубки, а не объёмы
+              if (vrMax > 12) warnings.push('#' + i + ': ПОДОЗРИТЕЛЬНО — сосуд (mat ' + mat + ') нарисован ' + o.op + ' с r=' + vrMax.toFixed(1) +
+                ' (сосуды — tube/curve с r 1–8, эллипсоидами рисуют органы)');
+            } else if (!erase && vrMax > N * 0.45) {
+              // страховка: объект размером с полкуба — почти наверняка ошибка
+              // («оболочка эллипсоидом + вырезать всё лишнее»)
+              warnings.push('#' + i + ': ПОДОЗРИТЕЛЬНО — ' + o.op + ' mat ' + mat + ' с r=' + vrMax.toFixed(0) + ' > 0.45·N — проверь, не «оболочка» ли это');
+            }
+          }
           else if (o.op === 'tube' || o.op === 'curve') cnt = scenePaintTube(labels, N, o, mat, erase, onlyMat);
           else if (o.op === 'tetra') {
             var tp = o.pts;
@@ -3621,7 +3712,7 @@ void main(){
         return;
       }
       if (anyData && !confirm('Импорт сцены «' + name + '» заменит текущий объём. Продолжить?')) return;
-      if (!applyProject({ version: 1, N: N, anyData: true }, labels)) {
+      if (!applyProject({ version: 1, N: N, anyData: true }, labels, true)) {
         alert('Не удалось применить сцену.');
         return;
       }
@@ -4089,7 +4180,7 @@ void main(){
 
   // Применение проекта (автосохранение и файл .3srez): сетка, метки, палитра,
   // видимость, камера, срезы. Возвращает false при недопустимых данных.
-  function applyProject(m, labels) {
+  function applyProject(m, labels, skipMatReset) {
     if (!m || !labels || !m.N) return false;
     // другая сетка: аллоцируем под сохранённую, если она допустима
     if (m.N !== VW) {
@@ -4117,6 +4208,7 @@ void main(){
     rebuildTransposedFull(); // Перф: копия для сагиттального среза
     usedVoxels = countNonZero(labels);
     anyData = usedVoxels > 0;
+    if (!skipMatReset) resetMaterialsToStock(); // новый проект — свои материалы прежнего не протекают (applyScene передаёт true: сам сбросил и создал палитру сцены)
     applySavedMeta(m);
     // GPU целиком: объём и LUT
     gl.bindTexture(gl.TEXTURE_3D, volTex);
