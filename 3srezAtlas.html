@@ -102,6 +102,13 @@ body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 var(--f-ui);pa
   gap:8px;
 }
 .vp-info{color:var(--accent);text-transform:none;letter-spacing:0}
+.vp-coords{color:var(--muted);text-transform:none;letter-spacing:0;font:500 11px var(--f-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60%}
+.ruler-tip{
+  position:fixed;transform:translate(-50%,-100%);
+  background:rgba(10,12,16,.9);border:1px solid #ffd24d;color:#ffd24d;
+  font:600 12px var(--f-mono,monospace);padding:2px 7px;border-radius:5px;
+  pointer-events:none;white-space:nowrap;z-index:60;
+}
 .vp-body{
   flex:1;
   position:relative;
@@ -351,6 +358,9 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     <button class="rail-btn" id="railEraser" type="button" title="Ластик (E)">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M9.2 2.8l4 4L7 13H4.2l-1-1z"/><path d="M6.8 5.2l4 4"/></svg>
     </button>
+    <button class="rail-btn" id="railRuler" type="button" title="Линейка (M)">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11L11 2l3 3L5 14z"/><path d="M5.5 7.5l1.5 1.5M8 5l1.5 1.5"/></svg>
+    </button>
     <div class="rail-sep"></div>
     <button class="rail-swatch" id="railMat" type="button" title="Материал"></button>
     <div class="rail-sep"></div>
@@ -380,7 +390,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
       <button type="button" class="vp-tab" id="tab-3d" data-view="3d">3D</button>
     </div>
     <div class="viewport" id="vp-axial">
-      <div class="vp-head"><span>Аксиальная</span><span class="vp-info" id="axialInfo">Y=0 / 0</span></div>
+      <div class="vp-head"><span>Аксиальная</span><span class="vp-info" id="axialInfo">Y=0 / 0</span><span class="vp-coords" id="coords-axial">—</span></div>
       <div class="vp-body" id="axialBody">
         <canvas id="canvas-axial" tabindex="0" aria-label="Аксиальный срез"></canvas>
       </div>
@@ -392,7 +402,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </div>
 
     <div class="viewport" id="vp-sagittal">
-      <div class="vp-head"><span>Сагиттальная</span><span class="vp-info" id="sagittalInfo">X=0 / 0</span></div>
+      <div class="vp-head"><span>Сагиттальная</span><span class="vp-info" id="sagittalInfo">X=0 / 0</span><span class="vp-coords" id="coords-sagittal">—</span></div>
       <div class="vp-body" id="sagittalBody">
         <canvas id="canvas-sagittal" tabindex="0" aria-label="Сагиттальный срез"></canvas>
       </div>
@@ -404,7 +414,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
     </div>
 
     <div class="viewport" id="vp-frontal">
-      <div class="vp-head"><span>Фронтальная</span><span class="vp-info" id="frontalInfo">Z=0 / 0</span></div>
+      <div class="vp-head"><span>Фронтальная</span><span class="vp-info" id="frontalInfo">Z=0 / 0</span><span class="vp-coords" id="coords-frontal">—</span></div>
       <div class="vp-body" id="frontalBody">
         <canvas id="canvas-frontal" tabindex="0" aria-label="Фронтальный срез"></canvas>
       </div>
@@ -438,6 +448,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
       <div class="seg" id="toolSeg" role="group" aria-label="Инструмент">
         <button type="button" data-tool="brush" aria-pressed="true">Кисть</button>
         <button type="button" data-tool="eraser" aria-pressed="false">Ластик</button>
+        <button type="button" data-tool="ruler" title="Линейка (M): тяни по срезу — длина в вокселях и см" aria-pressed="false">Линейка</button>
       </div>
     </div>
 
@@ -475,6 +486,13 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
         </label>
       </div>
       <p class="hint" id="perfStats" style="font-family:var(--f-mono);font-size:11px;color:var(--muted)">—</p>
+    </div>
+
+    <div class="group">
+      <div class="label">Измерения</div>
+      <div class="field"><div class="top"><span>Рост тела (для см/см³)</span><span id="bodyHVal">170</span></div>
+        <input type="range" id="bodyH" min="60" max="220" value="170" aria-label="Рост тела в сантиметрах"></div>
+      <p class="hint">Воксель = рост / N по вертикали. Линейка (M) меряет в вокселях и см; объём материала под курсором — в см³. Esc — убрать линейку.</p>
     </div>
 
     <div class="group">
@@ -907,6 +925,9 @@ void main(){
   var volTex = null;
   var anyData = false;
   var usedVoxels = 0; // живых вокселей: кисть +, ластик/undo −, anyData = (usedVoxels > 0)
+  // Морозилка: кэш объёмов материалов (voxels на метку). Ленивый пересчёт
+  // с троттлингом — после штриха не сканируем 56М вокселей на каждый ховер.
+  var matVolCache = null, matVolDirty = true, matVolLast = 0;
   function countNonZero(arr) {
     for (var i = 0, n = 0; i < arr.length; i++) if (arr[i]) n++;
     return n;
@@ -920,6 +941,7 @@ void main(){
     volLabelsT = (VW <= TRANSPOSE_MAX_N) ? new Uint8Array(VW * VH * VD) : null;
     anyData = false;
     usedVoxels = 0;
+    matVolCache = null; matVolDirty = true;
     if (volTex) { gl.deleteTexture(volTex); volTex = null; }
     volTex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
@@ -1310,6 +1332,7 @@ void main(){
   function renderView(v) {
     v.ctx.putImageData(getSliceImageData(v), 0, 0);
     if (onionSkin.enabled) drawOnionSkin(v);
+    drawViewOverlay(v);
   }
 
   /* ---------- Ф4: onion skin — соседние срезы поверх текущего ---------- */
@@ -1588,6 +1611,7 @@ void main(){
   function applyUndoEntry(e, data, toRedo, fromRedo) {
     // №3: счётчик занятых вокселей — разница «до» и «после» по боксу
     usedVoxels += countNonZero(data) - countBoxNonZero(e.box);
+    matVolDirty = true;
     anyData = usedVoxels > 0;
     copyBoxIntoVol(data, e.box, e.w, e.h);
     expandDirty(e.box.x0, e.box.y0, e.box.z0, e.box.x1, e.box.y1, e.box.z1);
@@ -1716,6 +1740,7 @@ void main(){
     if (painted > 0) {
       expandDirty(xMin, yMin, zMin, xMax, yMax, zMax);
       anyData = usedVoxels > 0;
+      matVolDirty = true;
     }
     return painted;
   }
@@ -1916,6 +1941,16 @@ void main(){
       v.canvas.focus();
       lastActiveView = v;
       var pos = getCanvasPos(v.canvas, e);
+      // Морозилка: линейка — измеряем, не рисуем
+      if (tool === 'ruler') {
+        rulerState.view = v;
+        rulerState.x0 = rulerState.x1 = pos[0];
+        rulerState.y0 = rulerState.y1 = pos[1];
+        rulerState.dragging = true;
+        rulerState.has = true;
+        scheduleSliceRender(v);
+        return;
+      }
       strokeState.drawing = true;
       strokeState.view = v;
       strokeState.lastX = pos[0];
@@ -1931,6 +1966,15 @@ void main(){
     });
 
     v.canvas.addEventListener('pointermove', function (e) {
+      if (tool === 'ruler') {
+        var rp = getCanvasPos(v.canvas, e);
+        updateCoordsReadout(v, rp[0], rp[1]);
+        if (rulerState.dragging) {
+          rulerState.x1 = rp[0]; rulerState.y1 = rp[1];
+          scheduleSliceRender(v);
+        }
+        return;
+      }
       if (!strokeState.drawing) return;
       e.preventDefault();
       var pos = getCanvasPos(v.canvas, e);
@@ -1943,6 +1987,11 @@ void main(){
     });
 
     function endStroke(e) {
+      if (tool === 'ruler' && rulerState.dragging) {
+        rulerState.dragging = false;
+        scheduleSliceRender(v);
+        return;
+      }
       if (!strokeState.drawing) return;
       strokeState.drawing = false;
       try { v.canvas.releasePointerCapture(e.pointerId); } catch (err) {}
@@ -1962,6 +2011,17 @@ void main(){
       if (e.shiftKey) delta *= 4;
       setSlice(v, v.slice + delta);
     }, { passive: false });
+
+    // Морозилка: координаты под курсором (кисть/ластик, вне штриха)
+    v.canvas.addEventListener('pointermove', function (e) {
+      if (tool === 'ruler' || strokeState.drawing) return;
+      var p = getCanvasPos(v.canvas, e);
+      updateCoordsReadout(v, p[0], p[1]);
+    });
+    v.canvas.addEventListener('pointerleave', function () {
+      var el = $('coords-' + v.key);
+      if (el) el.textContent = '—';
+    });
 
     v.canvas.addEventListener('keydown', function (e) {
       var d = 0;
@@ -1991,6 +2051,102 @@ void main(){
       moveCrosshair(v, p[0], p[1]);
     });
   })(views[kc]);
+
+  /* ---------- Морозилка: линейка, координаты, L/R/A/P ---------- */
+  // Ориентация осей: X 0=право тела → N-1=лево; Y 0=голова → N-1=ноги;
+  // Z 0=спина → N-1=перед. Вид→пиксели: frontal x=X,y=Y; sagittal x=Z,y=Y;
+  // axial x=X, y=(VD-1-Z) («перед» сверху).
+  var bodyHeightCm = 170;
+  var BODYH_KEY = '3srez.bodyH';
+  try { var _bh = +localStorage.getItem(BODYH_KEY); if (_bh >= 60 && _bh <= 220) bodyHeightCm = _bh; } catch (err) {}
+  function voxelCm() { return bodyHeightCm / VH; }
+  function fmtVox(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ' '); }
+  function materialVolumes() {
+    if (matVolCache && !matVolDirty) return matVolCache;
+    var now = performance.now();
+    if (matVolCache && now - matVolLast < 500) return matVolCache; // покажем кэш, пересчёт позже
+    var out = new Uint32Array(256);
+    for (var i = 0; i < volLabels.length; i++) out[volLabels[i]]++;
+    matVolCache = out;
+    matVolDirty = false;
+    matVolLast = now;
+    return out;
+  }
+  // воксельная координата точки канваса [x, y, z]
+  function viewVoxel(v, cx, cy) {
+    var ix = clamp(Math.round(cx), 0, v.W_p - 1), iy = clamp(Math.round(cy), 0, v.H_p - 1);
+    if (v.key === 'frontal') return [ix, iy, v.slice];
+    if (v.key === 'sagittal') return [v.slice, iy, ix];
+    return [ix, v.slice, VD - 1 - iy];
+  }
+  var rulerState = { view: null, x0: 0, y0: 0, x1: 0, y1: 0, dragging: false, has: false };
+  function clearRuler() { rulerState.has = false; rulerState.view = null; rulerTip.hidden = true; renderAllViews(); }
+  function updateCoordsReadout(v, cx, cy) {
+    var el = $('coords-' + v.key); if (!el) return;
+    var vx = viewVoxel(v, cx, cy);
+    var lab = volLabels[(vx[2] * VH + vx[1]) * VW + vx[0]];
+    var txt = 'X' + vx[0] + ' Y' + vx[1] + ' Z' + vx[2];
+    if (lab) {
+      var m = matById[lab];
+      if (m) {
+        var vc = materialVolumes()[lab];
+        txt += ' · ' + m.name + ' · ' + fmtVox(vc) + ' vox · ' + (vc * voxelCm() * voxelCm() * voxelCm()).toFixed(1) + ' см³';
+      }
+    }
+    el.textContent = txt;
+  }
+  // Оверлей поверх среза: подписи ориентации + линейка.
+  // Размеры задаются в экранных пикселях (делим на масштаб канваса),
+  // чтобы текст не раздувался на маленьких N.
+  function drawViewOverlay(v) {
+    var ctx = v.ctx;
+    var scale = 1;
+    try { var r = v.canvas.getBoundingClientRect(); if (r.width > 2) scale = r.width / v.W_p; } catch (err) {}
+    if (scale < 0.05) scale = 1;
+    function sp(px) { return px / scale; } // экранное → канвасное
+    function fsClamp(px) { var f = px / scale; return f < 4 ? 4 : (f > 16 ? 16 : f); } // но не мельче 4px канвы
+    ctx.save();
+    ctx.font = 'bold ' + fsClamp(11).toFixed(1) + 'px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = sp(3);
+    ctx.strokeStyle = 'rgba(0,0,0,.65)';
+    ctx.fillStyle = 'rgba(255,255,255,.92)';
+    var m = sp(14), midX = v.W_p / 2, midY = v.H_p / 2;
+    function tag(t, x, y) { ctx.strokeText(t, x, y); ctx.fillText(t, x, y); }
+    if (v.key === 'frontal') { tag('R', m, midY); tag('L', v.W_p - m, midY); tag('S', midX, m + sp(4)); tag('I', midX, v.H_p - m); }
+    else if (v.key === 'sagittal') { tag('P', m, midY); tag('A', v.W_p - m, midY); tag('S', midX, m + sp(4)); tag('I', midX, v.H_p - m); }
+    else { tag('R', m, midY); tag('L', v.W_p - m, midY); tag('A', midX, m + sp(4)); tag('P', midX, v.H_p - m - sp(2)); }
+    if (rulerState.has && rulerState.view === v) {
+      var x0 = rulerState.x0, y0 = rulerState.y0, x1 = rulerState.x1, y1 = rulerState.y1;
+      ctx.strokeStyle = '#ffd24d';
+      ctx.fillStyle = '#ffd24d';
+      ctx.lineWidth = Math.max(1, sp(1.5));
+      ctx.setLineDash([sp(5), sp(4)]);
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(x0, y0, sp(3), 0, 6.284); ctx.fill();
+      ctx.beginPath(); ctx.arc(x1, y1, sp(3), 0, 6.284); ctx.fill();
+      updateRulerTip(); // текст измерения — HTML-подпись, не канва (чтобы была резкой)
+    }
+    ctx.restore();
+  }
+  // Измерение линейки: DOM-подпись поверх канвы — резкая при любом масштабе
+  var rulerTip = document.createElement('div');
+  rulerTip.className = 'ruler-tip';
+  rulerTip.hidden = true;
+  document.body.appendChild(rulerTip);
+  function updateRulerTip() {
+    if (!rulerState.has || !rulerState.view) { rulerTip.hidden = true; return; }
+    var v = rulerState.view;
+    var r = v.canvas.getBoundingClientRect();
+    if (r.width < 2) { rulerTip.hidden = true; return; }
+    var dvox = Math.hypot(rulerState.x1 - rulerState.x0, rulerState.y1 - rulerState.y0);
+    rulerTip.textContent = dvox.toFixed(1) + ' vox · ' + (dvox * voxelCm()).toFixed(1) + ' см';
+    rulerTip.style.left = (r.left + (rulerState.x0 + rulerState.x1) / 2 / v.W_p * r.width) + 'px';
+    rulerTip.style.top = (r.top + (rulerState.y0 + rulerState.y1) / 2 / v.H_p * r.height - 6) + 'px';
+    rulerTip.hidden = false;
+  }
 
   /* ---------- Кнопки и слайдеры слоёв ---------- */
   document.querySelectorAll('.slice-btn').forEach(function (btn) {
@@ -2047,6 +2203,7 @@ void main(){
     var after = new Uint8Array(before.length); // нули
     usedVoxels -= countNonZero(before);
     anyData = usedVoxels > 0;
+    matVolDirty = true;
     pushUndoEntry({ x0: bx0, y0: by0, z0: bz0, x1: bx1, y1: by1, z1: bz1 }, before, bw, bh, after);
     renderDirtyViews(); // бокс уже расширен — остальное не изменилось
     scheduleFrame();
@@ -2057,6 +2214,7 @@ void main(){
     if (volLabelsT) volLabelsT.fill(0); // Перф: копия для сагиттального
     anyData = false;
     usedVoxels = 0;
+    matVolCache = null; matVolDirty = true;
     // Ф2: вся история ссылается на старое содержимое — сбрасываем
     resetUndoHistory();
     gl.bindTexture(gl.TEXTURE_3D, volTex);
@@ -2662,6 +2820,7 @@ void main(){
         for (i = 0; i < volLabels.length; i++) if (volLabels[i] === m.id) volLabels[i] = 0;
         usedVoxels = countNonZero(volLabels);
         anyData = usedVoxels > 0;
+    matVolDirty = true;
         syncTransposedBox(0, 0, 0, VW - 1, VH - 1, VD - 1);
         resetUndoHistory(); // история ссылалась на прежнее содержимое
         clearOnionCaches();
@@ -2708,6 +2867,8 @@ void main(){
     // Ф2: инструменты и размер кисти
     if (code === 'KeyB') { setTool('brush'); return; }
     if (code === 'KeyE') { setTool('eraser'); return; }
+    if (code === 'KeyM') { setTool('ruler'); return; }
+    if (code === 'Escape' && rulerState.has) { clearRuler(); return; }
     if (code === 'BracketLeft') { changeBrushSize(-1); return; }
     if (code === 'BracketRight') { changeBrushSize(1); return; }
 
@@ -2739,6 +2900,22 @@ void main(){
   // Рейка: инструменты и индикатор материала
   $('railBrush').addEventListener('click', function () { setTool('brush'); });
   $('railEraser').addEventListener('click', function () { setTool('eraser'); });
+  $('railRuler').addEventListener('click', function () { setTool('ruler'); });
+
+  // Морозилка: рост тела (пересчёт воксель → см/см³)
+  (function () {
+    var el = $('bodyH');
+    el.value = bodyHeightCm;
+    $('bodyHVal').textContent = bodyHeightCm;
+    paintRange(el);
+    el.addEventListener('input', function () {
+      bodyHeightCm = +el.value;
+      $('bodyHVal').textContent = bodyHeightCm;
+      paintRange(el);
+      try { localStorage.setItem(BODYH_KEY, String(bodyHeightCm)); } catch (err) {}
+      renderAllViews();
+    });
+  })();
   $('railMat').addEventListener('click', function () { setPanelHidden(false); });
   // Рейка: Файл и Разрешение — меню открывается от кнопки рейки, панель не разворачивается
   $('railFile').addEventListener('click', function (e) {
@@ -2752,6 +2929,7 @@ void main(){
   function updateMiniRail() {
     $('railBrush').classList.toggle('active', tool === 'brush');
     $('railEraser').classList.toggle('active', tool === 'eraser');
+    $('railRuler').classList.toggle('active', tool === 'ruler');
     var m = matById[activeMaterialId];
     if (m) {
       $('railMat').style.background = m.color;
@@ -4489,6 +4667,7 @@ void main(){
     rebuildTransposedFull(); // Перф: копия для сагиттального среза
     usedVoxels = countNonZero(labels);
     anyData = usedVoxels > 0;
+    matVolDirty = true;
     if (!skipMatReset) resetMaterialsToStock(); // новый проект — свои материалы прежнего не протекают (applyScene передаёт true: сам сбросил и создал палитру сцены)
     applySavedMeta(m);
     // GPU целиком: объём и LUT
