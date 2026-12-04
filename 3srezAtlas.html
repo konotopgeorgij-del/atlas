@@ -3516,6 +3516,54 @@ void main(){
     for (i = 0; i < tets.length; i++) painted += scenePaintTetra(labels, N, tets[i], mat, erase, onlyMat);
     return painted;
   }
+  // Сосудистый ли материал: 7/8/9 или любой потомок (подтип артерии/вены/нерва)
+  function sceneIsVesselMat(mat) {
+    var m = matById[mat];
+    if (!m) return false;
+    return m.id === 7 || m.id === 8 || m.id === 9 ||
+           isMaterialDescendant(m, 7) || isMaterialDescendant(m, 8) || isMaterialDescendant(m, 9);
+  }
+  // tube «насквозь»: путь входит в чужой материал и выходит с другой стороны.
+  // Внутрипаренхиматозная ветвь должна обрываться внутри органа — тогда её
+  // внутренний отрезок примыкает к началу или концу пути. Путь сэмплируется
+  // плотно (шаг ≈3 вокселя) — редких узлов пути мало, орган между ними
+  // легко пропустить.
+  function sceneTubeThroughOrgan(labels, N, o, mat) {
+    var path = o.path;
+    if (!Array.isArray(path) || path.length < 3) return 0;
+    var pts = [];
+    for (var i = 0; i < path.length; i++) {
+      pts.push([sceneNum(path[i][0]), sceneNum(path[i][1]), sceneNum(path[i][2])]);
+    }
+    var inside = [];
+    for (i = 0; i < pts.length - 1; i++) {
+      var ax = pts[i][0], ay = pts[i][1], az = pts[i][2];
+      var bx = pts[i + 1][0], by = pts[i + 1][1], bz = pts[i + 1][2];
+      var seg = Math.hypot(bx - ax, by - ay, bz - az);
+      var steps = Math.max(1, Math.ceil(seg / 3));
+      for (var s = 0; s < steps; s++) {
+        var t = s / steps;
+        var x = Math.round(ax + (bx - ax) * t), y = Math.round(ay + (by - ay) * t), z = Math.round(az + (bz - az) * t);
+        if (x < 0 || y < 0 || z < 0 || x >= N || y >= N || z >= N) { inside.push(0); continue; }
+        var l = labels[(z * N + y) * N + x];
+        inside.push(l && l !== mat ? l : 0);
+      }
+    }
+    { // последняя точка пути
+      var xe = Math.round(pts[pts.length - 1][0]), ye = Math.round(pts[pts.length - 1][1]), ze = Math.round(pts[pts.length - 1][2]);
+      var le = 0;
+      if (xe >= 0 && ye >= 0 && ze >= 0 && xe < N && ye < N && ze < N) {
+        var lv = labels[(ze * N + ye) * N + xe];
+        le = (lv && lv !== mat) ? lv : 0;
+      }
+      inside.push(le);
+    }
+    var first = -1, last = -1;
+    for (i = 0; i < inside.length; i++) if (inside[i]) { if (first < 0) first = i; last = i; }
+    if (first < 0 || last - first < 4) return 0;
+    if (first === 0 || last === inside.length - 1) return 0; // начинается/кончается внутри — ок
+    return inside[first];
+  }
   function scenePaintTube(labels, N, o, mat, erase, onlyMat) {
     var path = o.path;
     if (!Array.isArray(path) || path.length < 2) return 0;
@@ -3703,6 +3751,12 @@ void main(){
           else if (o.op === 'prism') cnt = scenePaintPrism(labels, N, o, mat, erase, onlyMat);
           else { warnings.push('#' + i + ': неизвестный op "' + o.op + '"'); continue; }
           painted += cnt;
+          // Сосуд насквозь: вошёл в орган и вышел с другой стороны
+          if (!erase && cnt && (o.op === 'tube' || o.op === 'curve') && sceneIsVesselMat(mat)) {
+            var thr = sceneTubeThroughOrgan(labels, N, o, mat);
+            if (thr) warnings.push('#' + i + ': сосуд (mat ' + mat + ') проходит НАСКВОЗЬ материал ' + thr +
+              ' — внутрипаренхиматозная ветвь должна обрываться внутри органа, не доходя 2–3 вокселя до противоположной стенки');
+          }
         } catch (err) {
           warnings.push('#' + i + ': ' + (err && err.message ? err.message : err));
         }
@@ -3711,6 +3765,29 @@ void main(){
         alert('Сцена не создала ни одного вокселя — проверьте координаты и радиусы.');
         return;
       }
+      // Порядок рисования: непустой объект, нарисованный ПОСЛЕ сосуда,
+      // закрасит его (диафрагма поверх аорты, орган поверх ветви и т.п.)
+      (function () {
+        var lastNonVessel = -1, firstEarlyVessel = -1, ii, oo, mm;
+        for (ii = 0; ii < objects.length; ii++) {
+          oo = objects[ii] || {};
+          if (oo.mode === 'erase') continue;
+          mm = Math.round(sceneNum(oo.mat, 0));
+          if (remap && remap[mm] !== undefined) mm = remap[mm];
+          if (!sceneIsVesselMat(mm)) lastNonVessel = ii;
+        }
+        for (ii = 0; ii < objects.length && firstEarlyVessel < 0; ii++) {
+          oo = objects[ii] || {};
+          if (oo.mode === 'erase') continue;
+          mm = Math.round(sceneNum(oo.mat, 0));
+          if (remap && remap[mm] !== undefined) mm = remap[mm];
+          if (sceneIsVesselMat(mm) && lastNonVessel > ii) firstEarlyVessel = ii;
+        }
+        if (firstEarlyVessel >= 0) {
+          warnings.push('порядок: сосуды нарисованы раньше других объектов (объект #' + lastNonVessel +
+            ' перекроет их) — рисуй сосуды ПОСЛЕДНИМИ, после органов и оболочек');
+        }
+      })();
       if (anyData && !confirm('Импорт сцены «' + name + '» заменит текущий объём. Продолжить?')) return;
       if (!applyProject({ version: 1, N: N, anyData: true }, labels, true)) {
         alert('Не удалось применить сцену.');
