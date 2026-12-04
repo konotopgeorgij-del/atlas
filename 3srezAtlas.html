@@ -3461,6 +3461,45 @@ void main(){
 
   // Тетраэдр по 4 точкам (pts) — барицентрическая проверка, заполнение внутреннего
   // объёма. Идея «орган 4 точками»: 4 вершины → 4 треугольные грани → заливка.
+  // Криволинейный тетра (v2.1): bow — 6 чисел выпуклости рёбер (порядок рёбер:
+  // 01, 02, 03, 12, 13, 23; плюс — наружу от центра тетра, минус — вдавление).
+  // Каждое ребро становится дугой (смещение середины перпендикулярно ребру),
+  // объём = 8 подтетраэдров с серединами кривых рёбер.
+  function sceneBowMidpoint(P, ei, ej, bowVal) {
+    var a = P[ei], b = P[ej];
+    var m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+    if (!bowVal) return m;
+    var c = [(P[0][0] + P[1][0] + P[2][0] + P[3][0]) / 4,
+             (P[0][1] + P[1][1] + P[2][1] + P[3][1]) / 4,
+             (P[0][2] + P[1][2] + P[2][2] + P[3][2]) / 4];
+    var edge = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    var el2 = edge[0] * edge[0] + edge[1] * edge[1] + edge[2] * edge[2] || 1;
+    var d = [m[0] - c[0], m[1] - c[1], m[2] - c[2]];
+    var t = (d[0] * edge[0] + d[1] * edge[1] + d[2] * edge[2]) / el2;
+    d = [d[0] - edge[0] * t, d[1] - edge[1] * t, d[2] - edge[2] * t];
+    var len = Math.hypot(d[0], d[1], d[2]);
+    if (len < 1e-9) { d = [m[0] - c[0], m[1] - c[1], m[2] - c[2]]; len = Math.hypot(d[0], d[1], d[2]); }
+    if (len < 1e-9) return m;
+    return [m[0] + d[0] / len * bowVal, m[1] + d[1] / len * bowVal, m[2] + d[2] / len * bowVal];
+  }
+  function scenePaintTetraBow(labels, N, P, bow, mat, erase, onlyMat) {
+    var any = bow && (bow[0] || bow[1] || bow[2] || bow[3] || bow[4] || bow[5]);
+    if (!any) return scenePaintTetra(labels, N, P, mat, erase, onlyMat);
+    var M = [
+      sceneBowMidpoint(P, 0, 1, bow[0]), sceneBowMidpoint(P, 0, 2, bow[1]),
+      sceneBowMidpoint(P, 0, 3, bow[2]), sceneBowMidpoint(P, 1, 2, bow[3]),
+      sceneBowMidpoint(P, 1, 3, bow[4]), sceneBowMidpoint(P, 2, 3, bow[5])
+    ];
+    var tets = [
+      [P[0], M[0], M[1], M[2]], [P[1], M[0], M[3], M[4]],
+      [P[2], M[1], M[3], M[5]], [P[3], M[2], M[4], M[5]],
+      [M[0], M[1], M[3], M[5]], [M[0], M[1], M[5], M[2]],
+      [M[0], M[4], M[3], M[5]], [M[0], M[4], M[5], M[2]]
+    ];
+    var painted = 0;
+    for (var i = 0; i < tets.length; i++) painted += scenePaintTetra(labels, N, tets[i], mat, erase, onlyMat);
+    return painted;
+  }
   function scenePaintTetra(labels, N, pts, mat, erase, onlyMat) {
     var a = pts[0], b = pts[1], c = pts[2], d = pts[3];
     // ребра от a: b-a, c-a, d-a
@@ -3745,7 +3784,13 @@ void main(){
             if (Array.isArray(tp) && tp.length >= 4) {
               var T = [];
               for (var ti = 0; ti < 4; ti++) T.push([sceneNum(tp[ti][0]), sceneNum(tp[ti][1]), sceneNum(tp[ti][2])]);
-              cnt = scenePaintTetra(labels, N, T, mat, erase, onlyMat);
+              // bow: 6 чисел выпуклости рёбер (криволинейный тетра)
+              var bw = null;
+              if (Array.isArray(o.bow) && o.bow.length === 6) {
+                bw = [];
+                for (var bi = 0; bi < 6; bi++) bw.push(sceneNum(o.bow[bi], 0));
+              }
+              cnt = scenePaintTetraBow(labels, N, T, bw, mat, erase, onlyMat);
             } else warnings.push('#' + i + ': tetra требует pts из 4 точек');
           }
           else if (o.op === 'prism') cnt = scenePaintPrism(labels, N, o, mat, erase, onlyMat);
