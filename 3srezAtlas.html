@@ -3402,11 +3402,20 @@ void main(){
   // Шар радиуса rr с центром (fx,fy,fz): пишет erase?0:mat
   // Нанесение одного вокселя с учётом only-ластика:
   // erase + onlyMat → стирать ТОЛЬКО воксели материала onlyMat (подрезка органа)
+  // Учёт наложений: ключ lo*256+hi → число вокселей, где поздний объект
+  // закрасил ранний (для предупреждений «органы налезают друг на друга»)
+  var scenePairHits = {};
   function sceneApplyVoxel(labels, idx, val, erase, onlyMat) {
     if (erase) {
       if (onlyMat !== undefined && onlyMat !== null && labels[idx] !== onlyMat) return false;
       labels[idx] = 0;
       return true;
+    }
+    var prev = labels[idx];
+    if (prev && prev !== val) {
+      var lo = prev < val ? prev : val, hi = prev < val ? val : prev;
+      var k = lo * 256 + hi;
+      scenePairHits[k] = (scenePairHits[k] || 0) + 1;
     }
     labels[idx] = val;
     return true;
@@ -3555,6 +3564,36 @@ void main(){
     for (i = 0; i < tets.length; i++) painted += scenePaintTetra(labels, N, tets[i], mat, erase, onlyMat);
     return painted;
   }
+
+  // mode:"erase" + outside:true — ластик «всё ВНЕ фигуры» (чистовой контур):
+  // фигура та же (ellipsoid/tube/tetra/prism), но стирается не она, а всё,
+  // что снаружи неё. skip — защищённые материалы (например кость).
+  // Реализация: маска фигуры обычным рисовальщиком во временный буфер,
+  // затем один проход по кубу — обнуляем всё вне маски.
+  function sceneEraseOutside(labels, N, o, skipSet) {
+    var mask = new Uint8Array(N * N * N);
+    var cnt = 0, ti, bi;
+    if (o.op === 'sphere' || o.op === 'ellipsoid') cnt = scenePaintEllipsoid(mask, N, o, 1, false, undefined);
+    else if (o.op === 'tube' || o.op === 'curve') cnt = scenePaintTube(mask, N, o, 1, false, undefined);
+    else if (o.op === 'tetra') {
+      var tp = o.pts;
+      if (!Array.isArray(tp) || tp.length < 4) return -1;
+      var T = [];
+      for (ti = 0; ti < 4; ti++) T.push([sceneNum(tp[ti][0]), sceneNum(tp[ti][1]), sceneNum(tp[ti][2])]);
+      var bw = null;
+      if (Array.isArray(o.bow) && o.bow.length === 6) { bw = []; for (bi = 0; bi < 6; bi++) bw.push(sceneNum(o.bow[bi], 0)); }
+      cnt = scenePaintTetraBow(mask, N, T, bw, 1, false, undefined);
+    }
+    else if (o.op === 'prism') cnt = scenePaintPrism(mask, N, o, 1, false, undefined);
+    else return -1;
+    if (!cnt) return -1;
+    var erased = 0;
+    for (var i = 0; i < labels.length; i++) {
+      if (!mask[i] && !skipSet[labels[i]]) { labels[i] = 0; erased++; }
+    }
+    return erased;
+  }
+
   // Сосудистый ли материал: 7/8/9 или любой потомок (подтип артерии/вены/нерва)
   function sceneIsVesselMat(mat) {
     var m = matById[mat];
@@ -3743,6 +3782,7 @@ void main(){
       // Сначала — сброс к стоковым 13: новый файл = новый проект, свои
       // материалы прошлой сцены (и занятые ими id) сюда протекать не должны.
       var warnings = [];
+      scenePairHits = {};
       resetMaterialsToStock();
       var remap = importScenePalette(scene.palette, warnings);
       var labels = new Uint8Array(N * N * N);
@@ -3762,6 +3802,23 @@ void main(){
             if (remap && remap[om] !== undefined) om = remap[om];
             if (om < 1 || om > 255 || !matById[om]) { warnings.push('#' + i + ': only=' + o.only + ' (нет такого материала)'); continue; }
             onlyMat = om;
+          }
+          // v2.2: ластик «вне фигуры» — стереть всё вне объекта (чистовой контур),
+          // skip — защищённые материалы (например кость)
+          if (erase && o.outside) {
+            var skipSet = { 0: true };
+            if (Array.isArray(o.skip)) {
+              for (var si = 0; si < o.skip.length; si++) {
+                var sv = Math.round(sceneNum(o.skip[si], 0));
+                if (remap && remap[sv] !== undefined) sv = remap[sv];
+                if (sv >= 1 && sv <= 255 && matById[sv]) skipSet[sv] = true;
+                else warnings.push('#' + i + ': skip=' + o.skip[si] + ' (нет такого материала)');
+              }
+            }
+            var erased = sceneEraseOutside(labels, N, o, skipSet);
+            if (erased < 0) { warnings.push('#' + i + ': outside-стирание требует op sphere/ellipsoid/tube/curve/tetra/prism'); continue; }
+            painted += erased;
+            continue;
           }
           var cnt = 0;
           if (o.op === 'sphere' || o.op === 'ellipsoid') {
@@ -3832,6 +3889,62 @@ void main(){
           warnings.push('порядок: сосуды нарисованы раньше других объектов (объект #' + lastNonVessel +
             ' перекроет их) — рисуй сосуды ПОСЛЕДНИМИ, после органов и оболочек');
         }
+      })();
+      // Анализ результата: объёмы и bbox по материалам
+      var vol = {}, bb = {};
+      (function () {
+        var NN = N * N;
+        for (var i = 0; i < labels.length; i++) {
+          var v = labels[i]; if (!v) continue;
+          var z = (i / NN) | 0, rem = i - z * NN, y = (rem / N) | 0, x = rem - y * N;
+          vol[v] = (vol[v] || 0) + 1;
+          var b = bb[v]; if (!b) b = bb[v] = [x, x, y, y, z, z];
+          if (x < b[0]) b[0] = x; else if (x > b[1]) b[1] = x;
+          if (y < b[2]) b[2] = y; else if (y > b[3]) b[3] = y;
+          if (z < b[4]) b[4] = z; else if (z > b[5]) b[5] = z;
+        }
+      })();
+      // Наложения органов: пары «кто кого закрасил» (сосуды в органах — норма,
+      // кость с мягкими тканями контактирует легитимно, стандартные оболочки
+      // (кожа/мышцы/жир) друг на друге лежат по anatomии — всё это пропускаем;
+      // предупреждаем наезды с участием своих материалов-органов)
+      Object.keys(scenePairHits).forEach(function (k) {
+        var lo = (k / 256) | 0, hi = k - lo * 256, hits = scenePairHits[k];
+        if (sceneIsVesselMat(lo) || sceneIsVesselMat(hi)) return;
+        function isBoneM(m) { return m === 1 || (matById[m] && /кость|bone/i.test(matById[m].name)); }
+        if (isBoneM(lo) || isBoneM(hi)) return;
+        if (lo <= 13 && hi <= 13) return;
+        var vMin = Math.min(vol[lo] || 0, vol[hi] || 0);
+        if (hits < 150 || hits < vMin * 0.04) return;
+        var nA = matById[lo] ? matById[lo].name : lo, nB = matById[hi] ? matById[hi].name : hi;
+        warnings.push('материалы «' + nA + '» и «' + nB + '» налезают друг на друга (' + hits +
+          ' вокселей) — подправь координаты/размеры, структуры не должны перекрываться');
+      });
+      // Выход мягких тканей за скелет (если скелет нарисован)
+      (function () {
+        function isBone(m) { var t = matById[m]; return m === 1 || (t && /кость|bone/i.test(t.name)); }
+        var boneMin = [1e9, 1e9, 1e9], boneMax = [-1, -1, -1], boneVol = 0;
+        Object.keys(vol).forEach(function (k) {
+          var m = +k; if (!isBone(m)) return;
+          var b = bb[m]; if (!b) return;
+          boneVol += vol[m];
+          for (var a = 0; a < 3; a++) {
+            if (b[a * 2] < boneMin[a]) boneMin[a] = b[a * 2];
+            if (b[a * 2 + 1] > boneMax[a]) boneMax[a] = b[a * 2 + 1];
+          }
+        });
+        if (boneVol < 5000) return;
+        Object.keys(vol).forEach(function (k) {
+          var m = +k, t = matById[m];
+          if (!t || isBone(m) || sceneIsVesselMat(m) || vol[m] < 800) return;
+          var b = bb[m], out = [], names = ['x', 'y', 'z'];
+          for (var a = 0; a < 3; a++) {
+            if (b[a * 2] < boneMin[a] - 4) out.push(names[a] + ':' + b[a * 2] + '<' + boneMin[a]);
+            if (b[a * 2 + 1] > boneMax[a] + 4) out.push(names[a] + ':' + b[a * 2 + 1] + '>' + boneMax[a]);
+          }
+          if (out.length) warnings.push('«' + t.name + '» выступает за границы скелета (' + out.join(', ') +
+            ') — впиши орган внутрь рёбер или обрежь erase+outside');
+        });
       })();
       if (anyData && !confirm('Импорт сцены «' + name + '» заменит текущий объём. Продолжить?')) return;
       if (!applyProject({ version: 1, N: N, anyData: true }, labels, true)) {
