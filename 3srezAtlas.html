@@ -245,6 +245,16 @@ body.panel-hidden .panel{display:none}
 .mat-swatch{width:16px;height:16px;border-radius:4px;border:1px solid var(--line-2);flex:none}
 .mat-name{flex:1;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mat-vis{flex:none;cursor:pointer}
+.mat-row.child{border-left:2px solid var(--line-2)}
+.mat-branch{flex:none;width:10px;text-align:right;font-size:11px;color:var(--muted)}
+.mat-row .mat-edit-btn{flex:none;font-size:11px;padding:1px 7px;opacity:.7}
+.mat-row .mat-edit-btn:hover{opacity:1}
+.mat-edit{display:none;flex-wrap:wrap;gap:5px;align-items:center;padding:5px 6px 7px 26px;margin:-2px 0 2px;border-left:2px solid var(--accent)}
+.mat-edit.open{display:flex}
+.mat-edit input[type=text]{flex:1;min-width:90px;background:var(--stage);border:1px solid var(--line-2);border-radius:5px;color:var(--fg);padding:3px 6px;font-size:12px}
+.mat-edit input[type=color]{width:26px;height:22px;padding:0;border:1px solid var(--line-2);border-radius:5px;background:none;cursor:pointer}
+.mat-edit select{max-width:130px;background:var(--stage);border:1px solid var(--line-2);border-radius:5px;color:var(--fg);font-size:12px;padding:2px}
+.mat-edit .mat-del{color:var(--danger)}
 
 .tbtn{
   height:34px;min-width:34px;padding:0 10px;
@@ -445,8 +455,9 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
           <button class="tbtn" id="matShowAll" type="button">Показать все</button>
           <button class="tbtn" id="matHideAll" type="button">Скрыть все</button>
         </div>
+        <button class="tbtn" id="matAdd" type="button" style="margin-top:6px;width:100%">＋ Свой материал</button>
       </div>
-      <p class="hint">Клавиши 1–9, 0 — выбрать материал · Alt+клик по галочке — показать только его · клик по строке — рисовать этим</p>
+      <p class="hint">Клавиши 1–9, 0 — выбрать материал · Alt+клик по галочке — показать только его · клик по строке — рисовать этим · ✎ — имя, цвет, группа (подтип), удаление</p>
       <div class="field"><div class="top"><span>Ширина (радиус в плоскости)</span><span id="brushWVal">8</span></div>
         <input type="range" id="brushW" min="1" max="32" value="8" aria-label="Ширина кисти в вокселях"></div>
       <div class="field"><div class="top"><span>Глубина (радиус вдоль оси)</span><span id="brushDVal">8</span></div>
@@ -2318,7 +2329,10 @@ void main(){
 
   // Solo: виден только выбранный материал (Alt+клик по галочке)
   function soloMaterial(id) {
-    MATERIALS.forEach(function (m) { m.visible = (m.id === id); });
+    // соло группы: виден материал + все его подтипы
+    MATERIALS.forEach(function (m) {
+      m.visible = (m.id === id) || isMaterialDescendant(m, id);
+    });
     uploadFullLut();
     refreshMaterialList();
   }
@@ -2331,11 +2345,21 @@ void main(){
 
   function refreshMaterialList() {
     matList.innerHTML = '';
-    MATERIALS.forEach(function (m) {
+    materialTreeOrder().forEach(function (m) {
+      var depth = materialDepth(m);
       var row = document.createElement('div');
-      row.className = 'mat-row' + (m.id === activeMaterialId ? ' active' : '');
+      row.className = 'mat-row' + (m.id === activeMaterialId ? ' active' : '') + (depth > 0 ? ' child' : '');
       row.setAttribute('role', 'option');
       row.title = 'Клик — рисовать этим материалом';
+      row.style.marginLeft = (depth * 16) + 'px';
+
+      // ветка дерева: └ для подтипа
+      if (depth > 0) {
+        var br = document.createElement('span');
+        br.className = 'mat-branch';
+        br.textContent = '└';
+        row.appendChild(br);
+      }
 
       var sw = document.createElement('span');
       sw.className = 'mat-swatch';
@@ -2344,14 +2368,14 @@ void main(){
 
       var nm = document.createElement('span');
       nm.className = 'mat-name';
-      nm.textContent = m.id + ' · ' + m.name;
+      nm.textContent = m.id + ' · ' + m.name + (hasMaterialChildren(m.id) ? ' ▾' : '');
       row.appendChild(nm);
 
       var vis = document.createElement('input');
       vis.type = 'checkbox';
       vis.className = 'mat-vis';
       vis.checked = m.visible;
-      vis.title = 'Видимость · Alt+клик — показать только этот';
+      vis.title = 'Видимость (у группы — каскадно на подтипы) · Alt+клик — показать только этот';
       vis.addEventListener('click', function (e) {
         if (e.altKey) {
           e.preventDefault(); // свой toggle не нужен — соло расставит всё сам
@@ -2359,24 +2383,232 @@ void main(){
         }
       });
       vis.addEventListener('change', function () {
-        m.visible = vis.checked;
-        updateLutPixel(m.id); // один пиксель LUT, объём не трогаем
+        setMaterialGroupVisible(m, vis.checked); // каскад на дочерние подтипы
+        uploadFullLut();
+        refreshMaterialList();
       });
       row.appendChild(vis);
 
+      // ✎: имя / цвет / группа / удаление — у всех материалов,
+      // удаление только у своих (id ≥ 14)
+      var edBtn = document.createElement('button');
+      edBtn.type = 'button';
+      edBtn.className = 'tbtn mat-edit-btn';
+      edBtn.textContent = '✎';
+      edBtn.title = 'Имя, цвет, группа, удаление';
+      edBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        ed.classList.toggle('open');
+      });
+      row.appendChild(edBtn);
+
       row.addEventListener('click', function (e) {
-        if (e.target === vis) return; // клик по галочке не меняет активный
+        if (e.target === vis || e.target === edBtn) return; // клик по галочке/кнопке не меняет активный
         activeMaterialId = m.id;
         refreshMaterialList();
       });
       matList.appendChild(row);
+
+      // inline-редактор материала
+      var ed = document.createElement('div');
+      ed.className = 'mat-edit';
+
+      var nameIn = document.createElement('input');
+      nameIn.type = 'text';
+      nameIn.value = m.name;
+      nameIn.title = 'Название';
+      nameIn.addEventListener('change', function () {
+        m.name = nameIn.value.trim() || m.name;
+        refreshMaterialList();
+      });
+      ed.appendChild(nameIn);
+
+      var colIn = document.createElement('input');
+      colIn.type = 'color';
+      colIn.value = m.color;
+      colIn.title = 'Цвет';
+      colIn.addEventListener('input', function () {
+        m.color = colIn.value;
+        m.rgb = parseHex(m.color);
+        sw.style.background = m.color;
+        updateLutPixel(m.id); // один тексель LUT + перерисовка
+      });
+      ed.appendChild(colIn);
+
+      var sel = document.createElement('select');
+      sel.title = 'Группа (подтип какого материала)';
+      var opt0 = document.createElement('option');
+      opt0.value = '';
+      opt0.textContent = '— без группы —';
+      sel.appendChild(opt0);
+      MATERIALS.forEach(function (p) {
+        if (p.id === m.id || isMaterialDescendant(p, m.id)) return; // не в своего потомка
+        var o = document.createElement('option');
+        o.value = String(p.id);
+        o.textContent = p.id + ' · ' + p.name;
+        sel.appendChild(o);
+      });
+      sel.value = m.parent ? String(m.parent) : '';
+      sel.addEventListener('change', function () {
+        setMaterialParent(m, sel.value ? parseInt(sel.value, 10) : null);
+      });
+      ed.appendChild(sel);
+
+      if (m.id >= 14) {
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'tbtn mat-del';
+        del.textContent = 'Удалить';
+        del.title = 'Удалить материал (используемые воксели сотрутся с подтверждением)';
+        del.addEventListener('click', function () {
+          if (confirm('Удалить материал «' + m.name + '»?')) deleteCustomMaterial(m);
+        });
+        ed.appendChild(del);
+      }
+
+      matList.appendChild(ed);
     });
     matActiveVal.textContent = activeMaterialId;
     updateMiniRail();
   }
 
+  /* ---------- Подтипы материалов: свои материалы и группы ---------- */
+  var CUSTOM_COLOR_CYCLE = ['#7BC4A2', '#C9A0DC', '#E8A04C', '#8FB8D8', '#D8D878', '#DC8CC0', '#9AD0C2', '#C47B7B'];
+
+  function freeMaterialId() {
+    for (var id = 14; id <= 255; id++) if (!matById[id]) return id;
+    return 0;
+  }
+
+  function hasMaterialChildren(id) {
+    for (var i = 0; i < MATERIALS.length; i++) if (MATERIALS[i].parent === id) return true;
+    return false;
+  }
+
+  // m — потомок ancestorId? (по цепочке parent)
+  function isMaterialDescendant(m, ancestorId) {
+    var p = m.parent, guard = 0;
+    while (p && guard++ < 255) {
+      if (p === ancestorId) return true;
+      var pm = matById[p];
+      p = pm ? pm.parent : null;
+    }
+    return false;
+  }
+
+  // Глубина в дереве (0 — корень)
+  function materialDepth(m) {
+    var d = 0, p = m.parent, guard = 0;
+    while (p && guard++ < 255) {
+      d++;
+      var pm = matById[p];
+      p = pm ? pm.parent : null;
+    }
+    return d;
+  }
+
+  // Порядок отображения: дерево — родитель, затем его подтипы (рекурсивно),
+  // сироты (с несуществующим parent) — в конец
+  function materialTreeOrder() {
+    var out = [];
+    function emit(m) {
+      if (out.indexOf(m) >= 0) return; // защита от циклов
+      out.push(m);
+      MATERIALS.forEach(function (c) { if (c.parent === m.id) emit(c); });
+    }
+    MATERIALS.forEach(function (m) { if (!m.parent || !matById[m.parent]) emit(m); });
+    MATERIALS.forEach(function (m) { emit(m); }); // сироты и циклы — в конец
+    return out;
+  }
+
+  // Смена группы: подтип наследует цвет родителя и встаёт сразу под его веткой
+  function setMaterialParent(m, parentId) {
+    m.parent = parentId || null;
+    if (parentId) {
+      var p = matById[parentId];
+      if (p) {
+        m.color = p.color;
+        m.rgb = p.rgb;
+        paintMaterialEntries(m.id);
+      }
+    }
+    MATERIALS = materialTreeOrder(); // переставляем в древовидный порядок
+    updateLutPixel(m.id);
+    refreshMaterialList();
+  }
+
+  // Видимость с каскадом: у материала с подтипами флаг ставится и им (рекурсивно)
+  function setMaterialGroupVisible(m, vis) {
+    m.visible = vis;
+    paintMaterialEntries(m.id);
+    MATERIALS.forEach(function (c) {
+      if (c.parent === m.id) setMaterialGroupVisible(c, vis);
+    });
+  }
+
+  function addCustomMaterial() {
+    var id = freeMaterialId();
+    if (!id) { alert('Достигнут лимит 255 материалов.'); return; }
+    var n = 1;
+    MATERIALS.forEach(function (m) {
+      var mm = /^Свой (\d+)$/.exec(m.name);
+      if (mm) n = Math.max(n, parseInt(mm[1], 10) + 1);
+    });
+    var m = {
+      id: id, name: 'Свой ' + n,
+      color: CUSTOM_COLOR_CYCLE[(id - 14) % CUSTOM_COLOR_CYCLE.length],
+      visible: true, parent: null
+    };
+    m.rgb = parseHex(m.color);
+    MATERIALS.push(m);
+    matById[id] = m;
+    paintMaterialEntries(id);
+    uploadFullLut();
+    activeMaterialId = id;
+    refreshMaterialList();
+  }
+
+  // Гарантированно существующий материал (импорт сцены с mat > 13 без палитры)
+  function ensureCustomMaterial(id) {
+    var t = matById[id];
+    if (t) return t;
+    t = { id: id, name: 'Свой ' + (id - 13), color: CUSTOM_COLOR_CYCLE[(id - 14) % CUSTOM_COLOR_CYCLE.length], visible: true, parent: null };
+    t.rgb = parseHex(t.color);
+    MATERIALS.push(t);
+    matById[id] = t;
+    paintMaterialEntries(id);
+    return t;
+  }
+
+  function deleteCustomMaterial(m) {
+    var i, cnt = 0;
+    if (volLabels) {
+      for (i = 0; i < volLabels.length; i++) if (volLabels[i] === m.id) cnt++;
+      if (cnt && !confirm('Материал используется ' + cnt + ' воксел(ей). Стереть их и удалить материал?')) return;
+      if (cnt) {
+        for (i = 0; i < volLabels.length; i++) if (volLabels[i] === m.id) volLabels[i] = 0;
+        usedVoxels = countNonZero(volLabels);
+        anyData = usedVoxels > 0;
+        syncTransposedBox(0, 0, 0, VW - 1, VH - 1, VD - 1);
+        resetUndoHistory(); // история ссылалась на прежнее содержимое
+        clearOnionCaches();
+        invalidate3D();
+        renderAllViews();
+      }
+    }
+    // дети переходят к «дедушке» (или в корень)
+    MATERIALS.forEach(function (c) { if (c.parent === m.id) c.parent = m.parent || null; });
+    MATERIALS.splice(MATERIALS.indexOf(m), 1);
+    delete matById[m.id];
+    if (activeMaterialId === m.id) activeMaterialId = m.parent || 1;
+    uploadFullLut();
+    refreshMaterialList();
+    scheduleAutosave();
+  }
+
   $('matShowAll').addEventListener('click', function () { setAllVisible(true); });
   $('matHideAll').addEventListener('click', function () { setAllVisible(false); });
+  $('matAdd').addEventListener('click', addCustomMaterial);
 
   /* Ф1: горячие клавиши 1–9 и 0 — выбор активного материала
      (1–9 → материалы 1–9, 0 → материал 10 «Орган») */
@@ -3188,6 +3420,58 @@ void main(){
     return painted;
   }
 
+  // Палитра из JSON-сцены: пресеты 1–13 переименовываются/перекрашиваются,
+  // свои id 14–255 создаются; занятые id переназначаются на свободные
+  // (возвращается карта sceneId → localId или null)
+  function importScenePalette(palette, warnings) {
+    if (!Array.isArray(palette) || !palette.length) return null;
+    var remap = null, changed = false;
+    // Проход 1: имена/цвета пресетов, создание своих материалов
+    palette.forEach(function (p, pi) {
+      if (!p || typeof p !== 'object') return;
+      var id = Math.round(sceneNum(p.id, 0));
+      if (id < 1 || id > 255) return;
+      var name = typeof p.name === 'string' && p.name ? p.name : null;
+      var color = (typeof p.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(p.color)) ? p.color : null;
+      var t = matById[id];
+      if (id <= 13) {
+        if (t && (name || color)) {
+          if (name) t.name = name;
+          if (color) { t.color = color; t.rgb = parseHex(color); }
+          changed = true;
+        }
+        return;
+      }
+      if (t) {
+        // id занят: если это тот же материал по имени — ок, иначе свободный id
+        if (!(name && t.name === name)) {
+          var nf = freeMaterialId();
+          if (!nf) { warnings.push('палитра #' + pi + ': нет свободных id для mat=' + id); return; }
+          (remap = remap || {})[id] = nf;
+        }
+      } else {
+        t = { id: id, name: name || ('Свой ' + (id - 13)), color: color || '#888888', visible: true, parent: null };
+        t.rgb = parseHex(t.color);
+        MATERIALS.push(t);
+        matById[id] = t;
+        paintMaterialEntries(id);
+        changed = true;
+      }
+    });
+    // Проход 2: группы (родитель мог создаться позже в списке)
+    palette.forEach(function (p) {
+      if (!p || typeof p !== 'object') return;
+      var id = Math.round(sceneNum(p.id, 0));
+      if (id < 1 || id > 255 || !matById[id]) return;
+      if (typeof p.parent === 'number' && p.parent >= 1 && p.parent <= 255 && p.parent !== id && matById[p.parent]) {
+        matById[id].parent = p.parent;
+        changed = true;
+      }
+    });
+    if (changed) refreshMaterialList();
+    return remap;
+  }
+
   function applyScene(scene, name) {
     try {
       if (!scene || scene.format !== '3srez-scene') {
@@ -3209,6 +3493,9 @@ void main(){
         return;
       }
       if (objects.length > SCENE_MAX_OBJECTS) objects = objects.slice(0, SCENE_MAX_OBJECTS);
+      // Палитра сцены: переименование/перекраска пресетов, создание своих
+      // материалов (id 14–255), ремап занятых id
+      var remap = importScenePalette(scene.palette, warnings);
       var labels = new Uint8Array(N * N * N);
       var painted = 0, warnings = [];
       for (var i = 0; i < objects.length; i++) {
@@ -3216,7 +3503,9 @@ void main(){
           var o = objects[i] || {};
           var erase = o.mode === 'erase';
           var mat = Math.round(sceneNum(o.mat, 0));
-          if (!erase && (mat < 1 || mat > 13)) { warnings.push('#' + i + ': mat=' + o.mat + ' (нужно 1–13)'); continue; }
+          if (!erase && (mat < 1 || mat > 255)) { warnings.push('#' + i + ': mat=' + o.mat + ' (нужно 1–255)'); continue; }
+          if (remap && remap[mat] !== undefined) mat = remap[mat];
+          if (!erase && !matById[mat]) ensureCustomMaterial(mat); // сцена без палитры
           var cnt = 0;
           if (o.op === 'sphere' || o.op === 'ellipsoid') cnt = scenePaintEllipsoid(labels, N, o, mat, erase);
           else if (o.op === 'tube') cnt = scenePaintTube(labels, N, o, mat, erase);
@@ -3415,7 +3704,11 @@ void main(){
       var scene = {
         format: '3srez-scene', version: 1, N: N, approx: true,
         objects: objects,
-        palette: MATERIALS.map(function (m) { return { id: m.id, name: m.name, color: m.color }; }),
+        palette: MATERIALS.map(function (m) {
+          var pe = { id: m.id, name: m.name, color: m.color };
+          if (m.parent) pe.parent = m.parent;
+          return pe;
+        }),
         note: 'Аппроксимация: связные компоненты рекурсивно разбиты на части, каждая заменена эллипсоидом ' +
               '(vox — вокселей в части). Координаты — воксели куба N³, index=(z*N+y)*N+x. Повторный импорт приблизителен.'
       };
@@ -3604,7 +3897,7 @@ void main(){
       N: VW,
       savedAt: new Date().toISOString(),
       materials: MATERIALS.map(function (m) {
-        return { id: m.id, name: m.name, color: m.color, visible: m.visible };
+        return { id: m.id, name: m.name, color: m.color, visible: m.visible, parent: m.parent || null };
       }),
       camera: { yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, roll: cam.roll, fov: cam.fov },
       slices: { frontal: views.frontal.slice, sagittal: views.sagittal.slice, axial: views.axial.slice },
@@ -3642,12 +3935,24 @@ void main(){
   }
 
   function applySavedMeta(m) {
+    // Проход 1: создаём отсутствующие свои материалы (id 14–255)
+    (m.materials || []).forEach(function (s) {
+      if (!matById[s.id]) {
+        if (!(s.id >= 14 && s.id <= 255)) return;
+        var t = { id: s.id, name: 'Свой ' + (s.id - 13), color: '#888888', visible: true, parent: null };
+        t.rgb = parseHex(t.color);
+        MATERIALS.push(t);
+        matById[s.id] = t;
+      }
+    });
+    // Проход 2: имя/цвет/видимость/группа (parent мог создаться в проходе 1)
     (m.materials || []).forEach(function (s) {
       var t = matById[s.id];
       if (!t) return;
       if (typeof s.name === 'string') t.name = s.name;
       if (typeof s.color === 'string') { t.color = s.color; t.rgb = parseHex(s.color); } // №6
       t.visible = !!s.visible;
+      t.parent = (typeof s.parent === 'number' && matById[s.parent]) ? s.parent : null;
     });
     rebuildLutData();
     // Ф3: LUT нужно залить и в GPU — иначе видимость материалов на срезах
