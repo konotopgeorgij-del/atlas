@@ -566,6 +566,23 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
       </div>
     </div>
 
+    <div class="group">
+      <div class="label">Экспорт вида</div>
+      <div class="grid2">
+        <button class="tbtn" id="shot3d" type="button">Скриншот 3D</button>
+        <button class="tbtn" id="shotSlices" type="button">Срезы листом</button>
+      </div>
+      <div class="grid2">
+        <button class="tbtn" id="rec3d" type="button" aria-pressed="false">Записать облёт</button>
+        <select class="tbtn" id="recDur" aria-label="Длительность облёта">
+          <option value="4">4 с</option>
+          <option value="8" selected>8 с</option>
+          <option value="15">15 с</option>
+        </select>
+      </div>
+      <p class="hint">Скриншот — PNG текущего кадра 3D (полное разрешение) или лист трёх срезов. Облёт — WebM: камера делает полный оборот за выбранное время, файл скачается сам. Срезы при записи лучше не крутить мышью — запишется как есть.</p>
+    </div>
+
     <p class="hint">
       Рисуйте на любом из трёх срезов — изменения сразу видны в остальных плоскостях и в 3D.
       Колесо мыши над срезом или стрелки на холсте переключают слой.
@@ -2449,6 +2466,96 @@ void main(){
       else to = { yaw: 0.55, pitch: 0.2, zoom: 0.88 };
       tweenCam(to);
     });
+  });
+
+  /* ---------- Экспорт вида: скриншоты и видео-облёт ---------- */
+  function downloadBlob(blob, name) {
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 5000);
+  }
+  function stampName(prefix, ext) {
+    var d = new Date(), p = function (n) { return (n < 10 ? '0' : '') + n; };
+    return prefix + '_' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' +
+      p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.' + ext;
+  }
+  // PNG текущего кадра 3D: рендерим прямо перед снимком, чтобы в кадре было
+  // полное разрешение и последняя камера (WebGL-буфер живёт один кадр)
+  $('shot3d').addEventListener('click', function () {
+    if (!gl) { alert('WebGL недоступен — 3D-скриншот не снять.'); return; }
+    render3D();
+    glCanvas.toBlob(function (b) {
+      if (b) { downloadBlob(b, stampName('3srez_3d', 'png')); console.log('[shot] 3D PNG: ' + b.size + ' байт'); }
+    }, 'image/png');
+  });
+  // Лист трёх срезов одним PNG (с подписями плоскости и номера слоя)
+  $('shotSlices').addEventListener('click', function () {
+    var list = [views.frontal, views.sagittal, views.axial];
+    var pad = 10, capH = 22;
+    var w = pad;
+    list.forEach(function (v) { w += v.W_p + pad; });
+    var h = pad + capH + Math.max.apply(null, list.map(function (v) { return v.H_p; })) + pad;
+    var cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    var c2 = cv.getContext('2d');
+    c2.fillStyle = '#0a0c11'; c2.fillRect(0, 0, w, h);
+    var x = pad;
+    list.forEach(function (v) {
+      c2.fillStyle = '#9fb0c8';
+      c2.font = '12px monospace';
+      c2.fillText(v.key + ' · ' + v.sliceLabel.textContent, x + 2, pad + 13);
+      c2.drawImage(v.canvas, x, pad + capH);
+      x += v.W_p + pad;
+    });
+    cv.toBlob(function (b) {
+      if (b) { downloadBlob(b, stampName('3srez_slices', 'png')); console.log('[shot] лист срезов PNG: ' + b.size + ' байт'); }
+    }, 'image/png');
+  });
+  // WebM-облёт: MediaRecorder пишет канву 3D, камера делает полный оборот
+  var recState = { rec: null, raf: 0, t0: 0, yaw0: 0, dur: 8000 };
+  $('rec3d').addEventListener('click', function () {
+    if (recState.rec) { recState.rec.stop(); return; } // повторный клик — досрочно стоп
+    if (!gl) { alert('WebGL недоступен.'); return; }
+    if (!glCanvas.captureStream || typeof MediaRecorder === 'undefined') {
+      alert('Запись видео не поддерживается этим браузером (нужен Chrome/Edge).');
+      return;
+    }
+    var dur = (+$('recDur').value || 8) * 1000;
+    var stream = glCanvas.captureStream(30);
+    var mime = '';
+    ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].forEach(function (mm) {
+      if (!mime) { try { if (MediaRecorder.isTypeSupported(mm)) mime = mm; } catch (e) {} }
+    });
+    try { recState.rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+    catch (err) { alert('MediaRecorder не запустился: ' + (err && err.message || err)); return; }
+    var chunks = [];
+    recState.rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+    recState.rec.onstop = function () {
+      cancelAnimationFrame(recState.raf); recState.raf = 0;
+      recState.rec = null;
+      $('rec3d').textContent = 'Записать облёт';
+      $('rec3d').setAttribute('aria-pressed', 'false');
+      var b = new Blob(chunks, { type: 'video/webm' });
+      if (b.size) { downloadBlob(b, stampName('3srez_orbit', 'webm')); console.log('[rec] WebM: ' + b.size + ' байт'); }
+      else alert('Запись пуста — попробуйте ещё раз.');
+    };
+    recState.yaw0 = cam.yaw;
+    recState.t0 = performance.now();
+    recState.dur = dur;
+    recState.rec.start();
+    $('rec3d').textContent = '■ Стоп';
+    $('rec3d').setAttribute('aria-pressed', 'true');
+    (function orbit() {
+      if (!recState.rec) return;
+      var k = Math.min(1, (performance.now() - recState.t0) / recState.dur);
+      cam.yaw = recState.yaw0 + k * Math.PI * 2; // полный оборот вокруг вертикали
+      invalidate3D();
+      if (k < 1) recState.raf = requestAnimationFrame(orbit);
+      else recState.rec.stop();
+    })();
   });
 
   /* ---------- Панель: инструмент ---------- */
