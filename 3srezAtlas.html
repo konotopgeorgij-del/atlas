@@ -1273,6 +1273,8 @@ void main(){
     v.canvas.width = v.W_p;
     v.canvas.height = v.H_p;
     v.img = null; // K4: сброс кэша ImageData при смене размеров
+    v.sliceCache = null;
+    v.draftImg = null;
     v.slice = clamp(v.slice, 0, v.maxSlice);
     updateSliceLabel(v);
     syncSliceUI(v);
@@ -1348,8 +1350,80 @@ void main(){
     }
     return v.img;
   }
+  // Черновой срез: плоскость в половину разрешения (каждый 2-й пиксель),
+  // растянутая на канвас без сглаживания. Только большие объёмы + режим
+  // производительности + активная прокрутка (sliceDraftUntil).
+  function putDraftSlice(v) {
+    var w2 = Math.max(1, v.W_p >> 1), h2 = Math.max(1, v.H_p >> 1);
+    if (!v.draftImg || v.draftImg.width !== w2 || v.draftImg.height !== h2) {
+      v.draftImg = v.ctx.createImageData(w2, h2);
+      v.draft32 = new Uint32Array(v.draftImg.data.buffer);
+      v.draftCv = document.createElement('canvas');
+      v.draftCv.width = w2;
+      v.draftCv.height = h2;
+      v.draftCtx = v.draftCv.getContext('2d');
+    }
+    var d32 = v.draft32, lab, p = 0;
+    if (v.key === 'frontal') {
+      var n = VW * VH;
+      for (var y = 0; y < h2; y++) {
+        var rowBase = v.slice * n + (y * 2) * VW;
+        for (var x = 0; x < w2; x++) d32[p++] = pal32[volLabels[rowBase + x * 2]];
+      }
+    } else if (v.key === 'sagittal') {
+      for (var yy = 0; yy < h2; yy++) {
+        var yv = yy * 2;
+        for (var zz = 0; zz < w2; zz++) {
+          lab = volLabels[(zz * 2 * VH + yv) * VW + v.slice];
+          d32[p++] = pal32[lab];
+        }
+      }
+    } else {
+      for (var pz = 0; pz < h2; pz++) {
+        var z = VD - 1 - pz * 2;
+        var zBase = z * VH + v.slice;
+        for (var xx = 0; xx < w2; xx++) d32[p++] = pal32[volLabels[zBase * VW + xx * 2]];
+      }
+    }
+    v.draftCtx.putImageData(v.draftImg, 0, 0);
+    v.ctx.imageSmoothingEnabled = false;
+    v.ctx.drawImage(v.draftCv, 0, 0, v.W_p, v.H_p);
+    v.ctx.imageSmoothingEnabled = true;
+  }
+
+  // LRU-кэш готовых полноразмерных срезов: возврат на виденный слой —
+  // мгновенный drawImage вместо перестроения плоскости.
+  function sliceCacheBudget() { return isMobileLike ? 12 * 1024 * 1024 : 48 * 1024 * 1024; }
+  function getSliceCanvas(v) {
+    if (!v.sliceCache) v.sliceCache = new Map();
+    var cv = v.sliceCache.get(v.slice);
+    if (cv) { // LRU: освежаем порядок
+      v.sliceCache.delete(v.slice);
+      v.sliceCache.set(v.slice, cv);
+      return cv;
+    }
+    cv = document.createElement('canvas');
+    cv.width = v.W_p;
+    cv.height = v.H_p;
+    cv.getContext('2d').putImageData(getSliceImageData(v), 0, 0);
+    v.sliceCache.set(v.slice, cv);
+    var maxEntries = Math.max(4, Math.floor(sliceCacheBudget() / (v.W_p * v.H_p * 4)));
+    while (v.sliceCache.size > maxEntries) {
+      v.sliceCache.delete(v.sliceCache.keys().next().value);
+    }
+    return cv;
+  }
+
   function renderView(v) {
-    v.ctx.putImageData(getSliceImageData(v), 0, 0);
+    // clearRect обязателен: пустые воксели прозрачны, а drawImage (в отличие
+    // от putImageData) рисует поверх с композицией — без очистки на срезе
+    // оставались бы силуэты onion и линии перекрестия с прошлых кадров.
+    v.ctx.clearRect(0, 0, v.W_p, v.H_p);
+    if (perfMode && sliceDraftUntil > performance.now() && isBigVolume()) {
+      putDraftSlice(v); // прокрутка на большом объёме — черновой кадр
+    } else {
+      v.ctx.drawImage(getSliceCanvas(v), 0, 0);
+    }
     if (onionSkin.enabled && !v.onionLazy) drawOnionSkin(v);
     drawViewOverlay(v);
   }
@@ -1433,11 +1507,15 @@ void main(){
     for (var k in views) {
       var v = views[k];
       if (v && v.onionCache) v.onionCache.clear();
+      if (v && v.sliceCache) v.sliceCache.clear();
     }
   }
 
   // Точечный сброс: силуэт среза S устарел, если правки задели его плоскость
   function invalidateOnionSlices(v, i0, i1) {
+    if (v.sliceCache) {
+      for (var s2 = i0; s2 <= i1; s2++) v.sliceCache.delete(s2);
+    }
     if (!v.onionCache) return;
     for (var s = i0; s <= i1; s++) {
       v.onionCache.delete(s * 2);
@@ -1921,28 +1999,39 @@ void main(){
     for (var i = 0; i < list.length; i++) renderView(list[i]);
   }
 
-  // Onion lazy-render (только в режиме производительности): при прокрутке слоёв
-  // силуэты соседних срезов не строятся и не рисуются — срез отдаётся сразу,
-  // а onion дорисовывается через ONION_LAZY_MS после остановки прокрутки.
-  // Вне режима производительности onion рисуется в реальном времени, как раньше.
+  // Ленивые срезы (только в режиме производительности):
+  // 1) onion lazy — силуэты соседних срезов откладываются до паузы прокрутки;
+  // 2) черновой рендер 2D — при прокрутке на БОЛЬШИХ объёмах срез строится
+  //    в половину разрешения, полноразмерный — после паузы.
+  // «Большой» объём: N ≥ 512 на десктопе, N ≥ 256 на мобильном.
   var ONION_LAZY_MS = 150;
-  var onionLazyTimers = {};
-  function setOnionLazy(v) {
-    if (!perfMode || !onionSkin.enabled) return;
-    v.onionLazy = true;
-    if (onionLazyTimers[v.key]) clearTimeout(onionLazyTimers[v.key]);
-    onionLazyTimers[v.key] = setTimeout(function () {
-      onionLazyTimers[v.key] = 0;
+  var isMobileLike = (navigator.deviceMemory || 8) <= 4 ||
+    (navigator.maxTouchPoints > 1 && Math.min(screen.width, screen.height) <= 820);
+  function isBigVolume() { return VW >= (isMobileLike ? 256 : 512); }
+  var sliceDraftUntil = 0;
+  var lazyTimers = {};
+  function setSliceLazy(v) {
+    if (!perfMode) return;
+    var draft = isBigVolume();
+    if (draft) sliceDraftUntil = performance.now() + ONION_LAZY_MS;
+    var onionLazy = onionSkin.enabled;
+    if (!draft && !onionLazy) return;
+    if (onionLazy) v.onionLazy = true;
+    if (lazyTimers[v.key]) clearTimeout(lazyTimers[v.key]);
+    lazyTimers[v.key] = setTimeout(function () {
+      lazyTimers[v.key] = 0;
       v.onionLazy = false;
-      scheduleSliceRender(v); // перерисовать уже с onion
-    }, ONION_LAZY_MS);
+      sliceDraftUntil = 0;
+      scheduleSliceRender(v); // догоняющий полноразмерный кадр (с onion)
+    }, ONION_LAZY_MS + 10);
   }
-  function clearOnionLazy() {
-    for (var k in onionLazyTimers) {
-      if (onionLazyTimers[k]) clearTimeout(onionLazyTimers[k]);
-      onionLazyTimers[k] = 0;
+  function clearSliceLazy() {
+    for (var k in lazyTimers) {
+      if (lazyTimers[k]) clearTimeout(lazyTimers[k]);
+      lazyTimers[k] = 0;
     }
     for (var k2 in views) if (views[k2]) views[k2].onionLazy = false;
+    sliceDraftUntil = 0;
   }
   function setSlice(v, newSlice) {
     newSlice = clamp(Math.round(newSlice), 0, v.maxSlice);
@@ -1952,7 +2041,7 @@ void main(){
     var slider = $('slice-' + v.key);
     if (slider) { slider.value = newSlice; paintRange(slider); }
     scheduleSliceRender(v);
-    setOnionLazy(v); // режим производительности: onion догонит после паузы
+    setSliceLazy(v); // режим производительности: черновой кадр + onion догонят после паузы
     scheduleAutosave(); // Ф3: положение срезов сохраняем
   }
 
@@ -2386,10 +2475,12 @@ void main(){
       resize3D();
       dirty3D = true;
     }
-    // выключили режим — onion больше не ленивый, дорисовать всё сразу
+    // выключили режим — черновых кадров и ленивого onion больше нет, дорисовать всё сразу
     if (!perfMode && onionSkin.enabled) {
-      clearOnionLazy();
+      clearSliceLazy();
       renderAllViews();
+    } else if (!perfMode) {
+      clearSliceLazy();
     }
   }
   $('perfBtn').addEventListener('click', togglePerf);
