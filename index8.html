@@ -1,0 +1,1422 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D-редактор объёма — три ортогональные плоскости</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Onest:wght@400;500;600&family=Unbounded:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#090a0e; --stage:#06070a; --panel:#0e1015; --line:#232733; --line-2:#333948;
+  --fg:#e8ebf2; --muted:#8a92a4; --accent:#8fd8e6; --accent-dim:rgba(143,216,230,.14);
+  --danger:#ff9a8a;
+  --f-ui:'Onest',system-ui,-apple-system,'Segoe UI',sans-serif;
+  --f-display:'Unbounded','Onest',system-ui,sans-serif;
+  --f-mono:'JetBrains Mono',ui-monospace,Menlo,Consolas,monospace;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{background:var(--bg)}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 var(--f-ui);padding:16px;min-height:100%}
+
+.app{display:grid;gap:12px;min-height:0}
+
+.workspace{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  grid-template-rows:1fr 1fr;
+  gap:10px;
+  min-height:0;
+  min-width:0;
+}
+
+.viewport{
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:var(--panel);
+  display:flex;
+  flex-direction:column;
+  min-height:0;
+  min-width:0;
+  overflow:hidden;
+}
+.vp-head{
+  padding:6px 10px;
+  border-bottom:1px solid var(--line);
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  font:500 11px var(--f-mono);
+  letter-spacing:.06em;
+  text-transform:uppercase;
+  color:var(--muted);
+  flex-shrink:0;
+  gap:8px;
+}
+.vp-info{color:var(--accent);text-transform:none;letter-spacing:0}
+.vp-body{
+  flex:1;
+  position:relative;
+  display:grid;
+  place-items:center;
+  min-height:0;
+  min-width:0;
+  overflow:hidden;
+  background-color:#0a0c11;
+  background-image:
+    linear-gradient(45deg, #16191f 25%, transparent 25%),
+    linear-gradient(-45deg, #16191f 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #16191f 75%),
+    linear-gradient(-45deg, transparent 75%, #16191f 75%);
+  background-size:16px 16px;
+  background-position:0 0, 0 8px, 8px -8px, -8px 0px;
+}
+#vp-3d .vp-body{
+  background-image:none;
+  background-color:var(--stage);
+}
+
+.vp-body canvas{
+  display:block;
+  touch-action:none;
+  outline:none;
+}
+#canvas-frontal,#canvas-sagittal,#canvas-axial{
+  cursor:crosshair;
+}
+#canvas-frontal:focus-visible,#canvas-sagittal:focus-visible,#canvas-axial:focus-visible{
+  box-shadow:0 0 0 2px var(--accent);
+}
+#gl{width:100%;height:100%;cursor:grab}
+#gl:active{cursor:grabbing}
+#gl:focus-visible{box-shadow:inset 0 0 0 2px var(--accent)}
+
+.vp-foot{
+  padding:6px 10px;
+  border-top:1px solid var(--line);
+  display:flex;
+  align-items:center;
+  gap:8px;
+  flex-shrink:0;
+}
+.vp-foot .slice-btn{
+  width:28px;height:28px;
+  border:1px solid var(--line-2);
+  border-radius:4px;
+  background:transparent;
+  color:var(--fg);
+  cursor:pointer;
+  display:grid;place-items:center;
+  font:500 14px var(--f-ui);
+}
+.vp-foot .slice-btn:hover{border-color:var(--muted)}
+.vp-foot .slice-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.vp-foot input[type=range]{flex:1;min-width:40px}
+
+.nogl{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center;color:var(--muted)}
+
+.panel{
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:var(--panel);
+  padding:16px;
+  display:flex;
+  flex-direction:column;
+  gap:18px;
+  min-width:0;
+  overflow:auto;
+}
+.group{display:flex;flex-direction:column;gap:12px;min-width:0}
+.label{font:500 11px var(--f-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.hint{margin:0;color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+.hint b{color:var(--fg);font-weight:500}
+
+.seg{display:grid;grid-template-columns:repeat(2,1fr);border:1px solid var(--line-2);border-radius:6px;overflow:hidden}
+.seg button{height:36px;border:0;border-right:1px solid var(--line-2);background:transparent;color:var(--muted);font:500 13px var(--f-ui);cursor:pointer}
+.seg button:last-child{border-right:0}
+.seg button:hover{color:var(--fg)}
+.seg button[aria-pressed="true"]{background:var(--accent-dim);color:var(--accent)}
+.seg button:focus-visible{outline-offset:-2px}
+
+.tbtn{
+  height:34px;min-width:34px;padding:0 10px;
+  border:1px solid var(--line-2);border-radius:6px;
+  background:transparent;color:var(--fg);
+  font:500 12.5px var(--f-ui);cursor:pointer;
+  display:inline-grid;place-items:center;
+}
+.tbtn:hover:not(:disabled){border-color:var(--muted)}
+.tbtn:disabled{opacity:.45;cursor:default}
+.tbtn.primary{background:var(--fg);color:#0a0b0f;border-color:var(--fg)}
+.tbtn.primary:hover{background:#fff}
+
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+
+.field{display:flex;flex-direction:column;gap:6px;min-width:0}
+.field .top{display:flex;justify-content:space-between;gap:8px;font-size:13px;color:var(--fg)}
+.field .top span:last-child{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+
+input[type=range]{
+  -webkit-appearance:none;appearance:none;
+  width:100%;height:18px;background:transparent;margin:0;--p:50%;
+}
+input[type=range]::-webkit-slider-runnable-track{height:3px;border-radius:2px;background:linear-gradient(to right,var(--accent) var(--p),var(--line-2) var(--p))}
+input[type=range]::-moz-range-track{height:3px;border-radius:2px;background:var(--line-2)}
+input[type=range]::-moz-range-progress{height:3px;border-radius:2px;background:var(--accent)}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:var(--fg);border:0;margin-top:-5.5px}
+input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:var(--fg);border:0}
+input[type=range]:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:2px}
+
+input[type=color]{
+  width:100%;height:38px;background:var(--panel);
+  border:1px solid var(--line-2);border-radius:6px;padding:3px;cursor:pointer;
+}
+input[type=color]::-webkit-color-swatch-wrapper{padding:0}
+input[type=color]::-webkit-color-swatch{border:none;border-radius:3px}
+input[type=color]::-moz-color-swatch{border:none;border-radius:3px}
+input[type=color]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+select{
+  height:38px;width:100%;
+  background:var(--panel);color:var(--fg);
+  border:1px solid var(--line-2);border-radius:6px;
+  padding:0 10px;font:inherit;cursor:pointer;
+}
+select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.mem-warn{color:var(--danger)}
+.mem-ok{color:var(--muted)}
+.brush-warn{color:var(--danger);font-size:12px;margin:0}
+
+@media (min-width:900px){
+  body{height:100%}
+  .app{grid-template-columns:minmax(0,1fr) 320px;height:100%}
+}
+@media (max-width:899px){
+  .workspace{grid-template-columns:1fr;grid-template-rows:repeat(4, minmax(240px, 45vh))}
+  .panel{max-height:none}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="workspace">
+    <div class="viewport" id="vp-axial">
+      <div class="vp-head"><span>Аксиальная</span><span class="vp-info" id="axialInfo">Y=0 / 0</span></div>
+      <div class="vp-body" id="axialBody">
+        <canvas id="canvas-axial" tabindex="0" aria-label="Аксиальный срез"></canvas>
+      </div>
+      <div class="vp-foot">
+        <button class="slice-btn" type="button" data-view="axial" data-dir="-1" aria-label="Предыдущий слой">←</button>
+        <input type="range" id="slice-axial" data-view="axial" aria-label="Слой аксиальной плоскости">
+        <button class="slice-btn" type="button" data-view="axial" data-dir="1" aria-label="Следующий слой">→</button>
+      </div>
+    </div>
+
+    <div class="viewport" id="vp-sagittal">
+      <div class="vp-head"><span>Сагиттальная</span><span class="vp-info" id="sagittalInfo">X=0 / 0</span></div>
+      <div class="vp-body" id="sagittalBody">
+        <canvas id="canvas-sagittal" tabindex="0" aria-label="Сагиттальный срез"></canvas>
+      </div>
+      <div class="vp-foot">
+        <button class="slice-btn" type="button" data-view="sagittal" data-dir="-1" aria-label="Предыдущий слой">←</button>
+        <input type="range" id="slice-sagittal" data-view="sagittal" aria-label="Слой сагиттальной плоскости">
+        <button class="slice-btn" type="button" data-view="sagittal" data-dir="1" aria-label="Следующий слой">→</button>
+      </div>
+    </div>
+
+    <div class="viewport" id="vp-frontal">
+      <div class="vp-head"><span>Фронтальная</span><span class="vp-info" id="frontalInfo">Z=0 / 0</span></div>
+      <div class="vp-body" id="frontalBody">
+        <canvas id="canvas-frontal" tabindex="0" aria-label="Фронтальный срез"></canvas>
+      </div>
+      <div class="vp-foot">
+        <button class="slice-btn" type="button" data-view="frontal" data-dir="-1" aria-label="Предыдущий слой">←</button>
+        <input type="range" id="slice-frontal" data-view="frontal" aria-label="Слой фронтальной плоскости">
+        <button class="slice-btn" type="button" data-view="frontal" data-dir="1" aria-label="Следующий слой">→</button>
+      </div>
+    </div>
+
+    <div class="viewport" id="vp-3d">
+      <div class="vp-head"><span>3D-просмотр</span><span class="vp-info" id="volInfo">— × — × —</span></div>
+      <div class="vp-body" id="vp3dBody">
+        <canvas id="gl" tabindex="0" aria-label="3D-просмотр объёма"></canvas>
+        <div class="nogl" id="nogl" hidden>Этот браузер не поддерживает WebGL 2.</div>
+      </div>
+    </div>
+  </div>
+
+  <aside class="panel">
+    <div class="group">
+      <div class="label">Инструмент</div>
+      <div class="seg" id="toolSeg" role="group" aria-label="Инструмент">
+        <button type="button" data-tool="brush" aria-pressed="true">Кисть</button>
+        <button type="button" data-tool="eraser" aria-pressed="false">Ластик</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="field"><div class="top"><span>Цвет</span></div>
+        <input type="color" id="color" value="#e8ebf2" aria-label="Цвет кисти"></div>
+      <div class="field"><div class="top"><span>Ширина (радиус в плоскости)</span><span id="brushWVal">8</span></div>
+        <input type="range" id="brushW" min="1" max="32" value="8" aria-label="Ширина кисти в вокселях"></div>
+      <div class="field"><div class="top"><span>Глубина (радиус вдоль оси)</span><span id="brushDVal">8</span></div>
+        <input type="range" id="brushD" min="0" max="32" value="8" aria-label="Глубина кисти в вокселях"></div>
+      <p class="brush-warn" id="brushWarn" hidden>Ширина × глубина &gt; 400 — большая область, рисование может подтормаживать.</p>
+      <div class="grid2">
+        <div class="seg" id="brushShapeSeg" role="group" aria-label="Форма кисти">
+          <button type="button" data-shape="0" aria-pressed="true">Эллипсоид</button>
+          <button type="button" data-shape="1" aria-pressed="false">Цилиндр</button>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+          <input type="checkbox" id="brushLink"> Связать
+        </label>
+      </div>
+      <p class="hint" id="perfStats" style="font-family:var(--f-mono);font-size:11px;color:var(--muted)">—</p>
+    </div>
+
+    <div class="group">
+      <div class="label">Очистка</div>
+      <div class="grid2">
+        <button class="tbtn" id="clearSlice" type="button">Очистить срез</button>
+        <button class="tbtn" id="clearAll" type="button">Очистить всё</button>
+      </div>
+      <p class="hint">Срез — тот, что последним получил фокус.</p>
+    </div>
+
+    <div class="group">
+      <div class="label">Разрешение</div>
+      <div class="field"><div class="top"><span>Пресет</span></div>
+        <select id="resPreset" aria-label="Пресет разрешения">
+          <option value="">— свой —</option>
+          <option value="mini">Мини · 128 × 128 × 128</option>
+          <option value="standard" selected>Стандарт · 256 × 256 × 256</option>
+          <option value="hd">HD · 384 × 384 × 384</option>
+          <option value="fullhd">Full HD · 512 × 512 × 512</option>
+          <option value="k2">2K · 768 × 768 × 768</option>
+          <option value="k4">4K · 1024 × 1024 × 1024</option>
+        </select>
+      </div>
+      <div class="field"><div class="top"><span>Размер (n × n × n)</span><span id="resNVal">256</span></div>
+        <input type="range" id="resN" min="32" max="1024" step="8" value="256" aria-label="Разрешение куба"></div>
+      <button class="tbtn primary" id="applyRes" type="button">Применить</button>
+      <p class="hint" id="resMemory">~16,0 МБ</p>
+    </div>
+
+    <div class="group">
+      <div class="label">Вид 3D</div>
+      <div class="seg" id="renderSeg" role="group" aria-label="Режим 3D">
+        <button type="button" data-mode="0" aria-pressed="true">Поверхность</button>
+        <button type="button" data-mode="1" aria-pressed="false">Объём (туман)</button>
+      </div>
+      <div class="field"><div class="top"><span>Порог</span><span id="threshVal">35%</span></div>
+        <input type="range" id="threshold" min="5" max="95" value="35" aria-label="Порог альфа для поверхности"></div>
+      <div class="field"><div class="top"><span>Плотность</span><span id="densVal">1.0</span></div>
+        <input type="range" id="density" min="1" max="30" value="10" aria-label="Плотность тумана"></div>
+      <div class="grid4" id="camPresets">
+        <button class="tbtn" type="button" data-cam="front">Фронт</button>
+        <button class="tbtn" type="button" data-cam="tq">3/4</button>
+        <button class="tbtn" type="button" data-cam="side">Сбоку</button>
+        <button class="tbtn" type="button" data-cam="top">Сверху</button>
+      </div>
+    </div>
+
+    <p class="hint">
+      Рисуйте на любом из трёх срезов — изменения сразу видны в остальных плоскостях и в 3D.
+      Колесо мыши над срезом или стрелки на холсте переключают слой.
+      Тяните по 3D-сцене, чтобы вращать; двойной клик возвращает вид.
+    </p>
+  </aside>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+
+  /* ---------- WebGL ---------- */
+  var glCanvas = $('gl');
+  var gl = null;
+  try { gl = glCanvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' }); } catch (e) {}
+  if (!gl) { $('nogl').hidden = false; return; }
+
+  var MAX_TEX_3D = gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) || 2048;
+
+  /* ---------- Размеры объёма ---------- */
+  var VW = 256, VH = 256, VD = 256;
+  var MAX_RES = Math.min(1024, MAX_TEX_3D);
+  var MEM_LIMIT_BYTES = 1024 * 1024 * 1024; // 1 ГБ
+
+  var RES_PRESETS = {
+    mini:     { N: 128  },
+    standard: { N: 256  },
+    hd:       { N: 384  },
+    fullhd:   { N: 512  },
+    k2:       { N: 768  },
+    k4:       { N: 1024 }
+  };
+
+  /* ---------- Шейдеры ---------- */
+  var VS = '#version 300 es\n' +
+    'void main(){\n' +
+    '  vec2 p = vec2(float((gl_VertexID<<1)&2), float(gl_VertexID&2));\n' +
+    '  gl_Position = vec4(p*2.0-1.0, 0.0, 1.0);\n' +
+    '}\n';
+
+  var FS = `#version 300 es
+precision highp float;
+precision highp sampler3D;
+uniform sampler3D uVol;
+uniform vec2 uRes, uOrigin;
+uniform vec3 uEye, uRight, uUp, uFwd, uH;
+uniform float uTanH;
+uniform int uMode;
+uniform float uThreshold;
+uniform float uDensity;
+uniform float uDim;
+out vec4 outColor;
+
+vec4 vol(vec3 p){
+  vec3 t = vec3(p.x/(2.0*uH.x)+0.5, 0.5 - p.y/(2.0*uH.y), p.z/(2.0*uH.z)+0.5);
+  return textureLod(uVol, t, 0.0);
+}
+
+vec3 computeNormal(vec3 p){
+  float eps = 1.0;
+  float al = vol(p - vec3(eps, 0.0, 0.0)).a;
+  float ar = vol(p + vec3(eps, 0.0, 0.0)).a;
+  float au = vol(p - vec3(0.0, eps, 0.0)).a;
+  float ad = vol(p + vec3(0.0, eps, 0.0)).a;
+  float an = vol(p - vec3(0.0, 0.0, eps)).a;
+  float af = vol(p + vec3(0.0, 0.0, eps)).a;
+  return normalize(vec3(al - ar, au - ad, an - af) + vec3(1e-9));
+}
+
+vec3 shade(vec3 p, vec3 N, vec4 C){
+  vec3 L = normalize(uEye - p);
+  if(dot(N, L) < 0.0) N = -N;
+  float diff = max(dot(N, L), 0.0);
+  return C.rgb * (0.25 + diff * 0.75);
+}
+
+bool boxHit(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, out float t0, out float t1){
+  vec3 inv = 1.0/(rd + vec3(1e-9));
+  vec3 a = (bmin-ro)*inv;
+  vec3 b = (bmax-ro)*inv;
+  vec3 lo = min(a,b);
+  vec3 hi = max(a,b);
+  t0 = max(max(lo.x,lo.y),lo.z);
+  t1 = min(min(hi.x,hi.y),hi.z);
+  return t1 > max(t0, 0.0);
+}
+
+float edgeLine(vec3 p, vec3 bmin, vec3 bmax, float w){
+  vec3 e = min(abs(p-bmin), abs(bmax-p));
+  float m = min(e.x, min(e.y, e.z));
+  float mx = max(e.x, max(e.y, e.z));
+  float med = e.x + e.y + e.z - m - mx;
+  return 1.0 - smoothstep(0.0, w, med);
+}
+vec3 lines(vec3 p, vec3 bmin, vec3 bmax){
+  return vec3(edgeLine(p,bmin,bmax,0.0030), edgeLine(p,bmin,bmax,0.0046), edgeLine(p,bmin,bmax,0.0068));
+}
+vec3 bgc(vec2 q){
+  float r = length(q*vec2(0.8,1.0));
+  return mix(vec3(0.040,0.046,0.060), vec3(0.010,0.012,0.017), smoothstep(0.1,1.5,r));
+}
+
+void surfaceMode(vec2 frag, out vec3 col){
+  vec2 uv = (frag*2.0 - uRes)/uRes.y;
+  vec3 rd = normalize(uFwd + uTanH*(uv.x*uRight + uv.y*uUp));
+  vec3 ro = uEye;
+  col = bgc(frag/uRes*2.0 - 1.0);
+  vec3 bmin = -uH;
+  vec3 bmax = uH;
+  float t0, t1;
+  if(!boxHit(ro, rd, bmin, bmax, t0, t1)) return;
+  float ts = max(t0, 0.0);
+  float len = t1 - ts;
+  float dt = 1.0 / uDim;
+  int maxSteps = 768;
+  int steps = int(len / dt);
+  if(steps > maxSteps) steps = maxSteps;
+  for(int i = 0; i < 768; i++){
+    if(i >= steps) break;
+    float t = ts + float(i) * dt;
+    vec3 p = ro + rd * t;
+    vec4 c = vol(p);
+    if(c.a >= uThreshold){
+      float tlo = t - dt;
+      float thi = t;
+      for(int b = 0; b < 8; b++){
+        float tmid = 0.5 * (tlo + thi);
+        vec3 pm = ro + rd * tmid;
+        vec4 cm = vol(pm);
+        if(cm.a >= uThreshold) thi = tmid; else tlo = tmid;
+      }
+      vec3 surfP = ro + rd * thi;
+      vec4 surfC = vol(surfP);
+      vec3 N = computeNormal(surfP);
+      col = shade(surfP, N, surfC);
+      col += vec3(0.62,0.70,0.82)*lines(surfP, bmin, bmax)*0.12;
+      return;
+    }
+  }
+  col += vec3(0.62,0.70,0.82)*lines(ro + rd*ts, bmin, bmax)*0.45;
+}
+
+void fogMode(vec2 frag, out vec3 col){
+  vec2 uv = (frag*2.0 - uRes)/uRes.y;
+  vec3 rd = normalize(uFwd + uTanH*(uv.x*uRight + uv.y*uUp));
+  vec3 ro = uEye;
+  col = bgc(frag/uRes*2.0 - 1.0);
+  vec3 bmin = -uH;
+  vec3 bmax = uH;
+  float t0, t1;
+  if(!boxHit(ro, rd, bmin, bmax, t0, t1)) return;
+  float ts = max(t0, 0.0);
+  float len = t1 - ts;
+  float dt = 0.5 / uDim;
+  int maxSteps = 1024;
+  int steps = int(len / dt);
+  if(steps > maxSteps) steps = maxSteps;
+  if(steps < 16) steps = 16;
+  float jitter = fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715))));
+  float tStart = ts + (jitter - 0.5) * dt;
+  vec3 acc = vec3(0.0);
+  float T = 1.0;
+  for(int i = 0; i < 1024; i++){
+    if(i >= steps) break;
+    float t = tStart + float(i) * dt;
+    vec3 p = ro + rd * t;
+    vec4 c = vol(p);
+    if(c.a >= uThreshold){
+      float a0 = c.a * uDensity;
+      if(a0 > 1.0) a0 = 1.0;
+      float a = 1.0 - pow(1.0 - a0, dt * uDim);
+      acc += T * a * c.rgb;
+      T *= 1.0 - a;
+      if(T < 0.02) break;
+    }
+  }
+  col = acc + T*col;
+  col += vec3(0.62,0.70,0.82)*lines(ro + rd*ts, bmin, uH)*0.45;
+}
+
+void main(){
+  vec2 frag = gl_FragCoord.xy - uOrigin;
+  if(uMode == 0){
+    surfaceMode(frag, outColor.rgb);
+  } else {
+    fogMode(frag, outColor.rgb);
+  }
+  outColor.a = 1.0;
+}
+`;
+
+  function compile(type, src) {
+    var s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || 'shader');
+    return s;
+  }
+  function mkProg(vs, fs) {
+    var p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) || 'link');
+    return p;
+  }
+  function locs(p, names) {
+    var o = {};
+    names.forEach(function (n) { o[n] = gl.getUniformLocation(p, n); });
+    return o;
+  }
+
+  var prog, U;
+  try {
+    prog = mkProg(VS, FS);
+    U = locs(prog, ['uVol','uRes','uOrigin','uEye','uRight','uUp','uFwd','uH','uTanH','uMode','uThreshold','uDim','uDensity']);
+  } catch (err) {
+    console.error(err);
+    $('nogl').textContent = 'Не удалось запустить отрисовку на этом устройстве.';
+    $('nogl').hidden = false;
+    return;
+  }
+  var vao = gl.createVertexArray();
+
+  /* ---------- Объём ---------- */
+  var volData = null;
+  var volTex = null;
+  var anyData = false;
+
+  function allocVolume() {
+    volData = new Uint8Array(VW * VH * VD * 4);
+    anyData = false;
+    if (volTex) gl.deleteTexture(volTex);
+    volTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D, volTex);
+    gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, VW, VH, VD);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RGBA, gl.UNSIGNED_BYTE, volData);
+  }
+
+  /* ---------- Утилиты ---------- */
+  function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+  function paintRange(el) {
+    var p = (el.value - el.min) / (el.max - el.min) * 100;
+    el.style.setProperty('--p', p + '%');
+  }
+  function norm(v) { var l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0]/l, v[1]/l, v[2]/l]; }
+  function cross(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+  function parseHex(hex) {
+    return [parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16)];
+  }
+
+  /* ---------- Плоскости ---------- */
+  var views = {
+    frontal: {
+      key: 'frontal', canvas: $('canvas-frontal'), ctx: null,
+      W_p: VW, H_p: VH, slice: 32, maxSlice: VD - 1,
+      sliceLabel: $('frontalInfo'), prefix: 'Z'
+    },
+    sagittal: {
+      key: 'sagittal', canvas: $('canvas-sagittal'), ctx: null,
+      W_p: VD, H_p: VH, slice: 128, maxSlice: VW - 1,
+      sliceLabel: $('sagittalInfo'), prefix: 'X'
+    },
+    axial: {
+      key: 'axial', canvas: $('canvas-axial'), ctx: null,
+      W_p: VW, H_p: VD, slice: 128, maxSlice: VH - 1,
+      sliceLabel: $('axialInfo'), prefix: 'Y'
+    }
+  };
+
+  for (var k in views) {
+    views[k].ctx = views[k].canvas.getContext('2d', { willReadFrequently: true });
+  }
+
+  function updateSliceLabel(v) {
+    v.sliceLabel.textContent = v.prefix + '=' + v.slice + ' / ' + v.maxSlice;
+  }
+  function syncSliceUI(v) {
+    var slider = $('slice-' + v.key);
+    if (!slider) return;
+    slider.min = 0;
+    slider.max = v.maxSlice;
+    slider.value = v.slice;
+    paintRange(slider);
+  }
+  function setupViewDimensions(v) {
+    if (v.key === 'frontal') { v.W_p = VW; v.H_p = VH; v.maxSlice = VD - 1; }
+    else if (v.key === 'sagittal') { v.W_p = VD; v.H_p = VH; v.maxSlice = VW - 1; }
+    else { v.W_p = VW; v.H_p = VD; v.maxSlice = VH - 1; }
+    v.canvas.width = v.W_p;
+    v.canvas.height = v.H_p;
+    v.slice = clamp(v.slice, 0, v.maxSlice);
+    updateSliceLabel(v);
+    syncSliceUI(v);
+  }
+  function layoutCanvas(v) {
+    var parent = v.canvas.parentElement;
+    var r = parent.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return;
+    var aspect = v.W_p / v.H_p;
+    var w, h;
+    if (r.width / aspect <= r.height) { w = r.width; h = w / aspect; }
+    else { h = r.height; w = h * aspect; }
+    var pad = 4;
+    if (w > r.width - pad) { w = r.width - pad; h = w / aspect; }
+    if (h > r.height - pad) { h = r.height - pad; w = h * aspect; }
+    v.canvas.style.width = Math.floor(w) + 'px';
+    v.canvas.style.height = Math.floor(h) + 'px';
+  }
+  function layoutAll() {
+    for (var k in views) layoutCanvas(views[k]);
+  }
+
+  /* ---------- Срез → ImageData ---------- */
+  function getSliceImageData(v) {
+    var img = v.ctx.createImageData(v.W_p, v.H_p);
+    var data = img.data;
+    var slice = v.slice;
+    var x, y, z, vi, idx;
+
+    if (v.key === 'frontal') {
+      var base = slice * VW * VH * 4;
+      data.set(volData.subarray(base, base + VW * VH * 4));
+    } else if (v.key === 'sagittal') {
+      idx = 0;
+      for (y = 0; y < VH; y++) {
+        var rowBase = y * VW + slice;
+        for (z = 0; z < VD; z++) {
+          vi = ((z * VH + y) * VW + slice) * 4;
+          data[idx++] = volData[vi];
+          data[idx++] = volData[vi+1];
+          data[idx++] = volData[vi+2];
+          data[idx++] = volData[vi+3];
+        }
+      }
+    } else {
+      idx = 0;
+      for (var pz = 0; pz < VD; pz++) {
+        z = VD - 1 - pz;
+        var zBase = z * VH + slice;
+        for (x = 0; x < VW; x++) {
+          vi = (zBase * VW + x) * 4;
+          data[idx++] = volData[vi];
+          data[idx++] = volData[vi+1];
+          data[idx++] = volData[vi+2];
+          data[idx++] = volData[vi+3];
+        }
+      }
+    }
+    return img;
+  }
+  function renderView(v) {
+    v.ctx.putImageData(getSliceImageData(v), 0, 0);
+  }
+  function renderAllViews() {
+    renderView(views.frontal);
+    renderView(views.sagittal);
+    renderView(views.axial);
+  }
+
+  /* ---------- Кисть ---------- */
+  var tool = 'brush';
+  var brushColor = '#e8ebf2';
+  var brushColorRGB = parseHex(brushColor);
+  var brushWidth = 8;
+  var brushDepth = 8;
+  var brushShape = 0; // 0=ellipsoid, 1=cylinder
+  var brushLinked = false;
+
+  /* ---------- Грязный бокс ---------- */
+  var dirtyBox = null; // {x0,y0,z0,x1,y1,z1}
+
+  function expandDirty(x0, y0, z0, x1, y1, z1) {
+    if (!dirtyBox) {
+      dirtyBox = { x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1 };
+    } else {
+      if (x0 < dirtyBox.x0) dirtyBox.x0 = x0;
+      if (y0 < dirtyBox.y0) dirtyBox.y0 = y0;
+      if (z0 < dirtyBox.z0) dirtyBox.z0 = z0;
+      if (x1 > dirtyBox.x1) dirtyBox.x1 = x1;
+      if (y1 > dirtyBox.y1) dirtyBox.y1 = y1;
+      if (z1 > dirtyBox.z1) dirtyBox.z1 = z1;
+    }
+  }
+
+  /* ---------- Штамп объёмной кисти (только внутри bbox) ---------- */
+  function stampBrush(v, cx, cy) {
+    var W = brushWidth;
+    var D = brushDepth;
+    var W2 = W * W, D2 = D * D;
+    var isEllipsoid = (brushShape === 0);
+    var isEraser = (tool === 'eraser');
+    var colR = brushColorRGB[0], colG = brushColorRGB[1], colB = brushColorRGB[2];
+
+    var ix = Math.round(cx), iy = Math.round(cy);
+    var slice = v.slice;
+    var vx, vy, vz;
+    if (v.key === 'frontal') { vx = ix; vy = iy; vz = slice; }
+    else if (v.key === 'sagittal') { vz = ix; vy = iy; vx = slice; }
+    else { vx = ix; vy = slice; vz = VD - 1 - iy; }
+
+    var xMin, xMax, yMin, yMax, zMin, zMax;
+    if (v.key === 'frontal') {
+      xMin = vx - W; xMax = vx + W;
+      yMin = vy - W; yMax = vy + W;
+      zMin = vz - D; zMax = vz + D;
+    } else if (v.key === 'sagittal') {
+      zMin = vz - W; zMax = vz + W;
+      yMin = vy - W; yMax = vy + W;
+      xMin = vx - D; xMax = vx + D;
+    } else {
+      xMin = vx - W; xMax = vx + W;
+      zMin = vz - W; zMax = vz + W;
+      yMin = vy - D; yMax = vy + D;
+    }
+    xMin = Math.max(0, xMin); xMax = Math.min(VW - 1, xMax);
+    yMin = Math.max(0, yMin); yMax = Math.min(VH - 1, yMax);
+    zMin = Math.max(0, zMin); zMax = Math.min(VD - 1, zMax);
+
+    if (xMin > xMax || yMin > yMax || zMin > zMax) return 0;
+
+    var painted = 0;
+    for (var z = zMin; z <= zMax; z++) {
+      var ddz = z - vz;
+      var ddz2 = ddz * ddz;
+      if (isEllipsoid && D > 0) {
+        var qz = ddz2 / D2;
+        if (qz > 1) continue;
+      }
+      for (var y = yMin; y <= yMax; y++) {
+        var ddy = y - vy;
+        var ddy2 = ddy * ddy;
+        var yBase = (z * VH + y) * VW;
+        for (var x = xMin; x <= xMax; x++) {
+          var ddx = x - vx;
+          var ddx2 = ddx * ddx;
+          var inShape;
+          if (v.key === 'frontal') {
+            var q = ddx2 + ddy2;
+            inShape = (isEllipsoid && D > 0) ? (q / W2 + ddz2 / D2 <= 1) : (q <= W2);
+          } else if (v.key === 'sagittal') {
+            var q = ddz2 + ddy2;
+            inShape = (isEllipsoid && D > 0) ? (q / W2 + ddx2 / D2 <= 1) : (q <= W2);
+          } else {
+            var q = ddx2 + ddz2;
+            inShape = (isEllipsoid && D > 0) ? (q / W2 + ddy2 / D2 <= 1) : (q <= W2);
+          }
+          if (!inShape) continue;
+          var vi = (yBase + x) * 4;
+          if (isEraser) {
+            volData[vi + 3] = 0;
+          } else {
+            volData[vi] = colR;
+            volData[vi + 1] = colG;
+            volData[vi + 2] = colB;
+            volData[vi + 3] = 255;
+          }
+          painted++;
+        }
+      }
+    }
+
+    if (painted > 0) {
+      expandDirty(xMin, yMin, zMin, xMax, yMax, zMax);
+      if (!isEraser) anyData = true;
+    }
+    return painted;
+  }
+
+  /* ---------- Отрезок: шаговые штампы ---------- */
+  function paintStrokeSegment(v, x0, y0, x1, y1) {
+    var dx = x1 - x0;
+    var dy = y1 - y0;
+    var dist = Math.sqrt(dx*dx + dy*dy);
+    var step = Math.max(1, brushWidth * 0.35);
+    var nStamps = Math.ceil(dist / step) + 1;
+    if (dist > 512 && nStamps > 64) nStamps = 64;
+    if (nStamps < 1) nStamps = 1;
+    if (nStamps > 256) nStamps = 256;
+
+    var painted = 0;
+    for (var i = 0; i < nStamps; i++) {
+      var t = (nStamps === 1) ? 1 : i / (nStamps - 1);
+      var cx = x0 + dx * t;
+      var cy = y0 + dy * t;
+      painted += stampBrush(v, cx, cy);
+    }
+    return painted;
+  }
+
+  /* ---------- Загрузка грязного бокса в GPU ---------- */
+  function uploadDirtyBox() {
+    if (!dirtyBox) return 0;
+    var b = dirtyBox;
+    var w = b.x1 - b.x0 + 1;
+    var h = b.y1 - b.y0 + 1;
+    var d = b.z1 - b.z0 + 1;
+    if (w <= 0 || h <= 0 || d <= 0) { dirtyBox = null; return 0; }
+
+    var layerBytes = w * h * 4;
+    var totalBytes = layerBytes * d;
+    var maxBytes = 64 * 1024 * 1024;
+    var layersThisFrame;
+    if (totalBytes <= maxBytes) {
+      layersThisFrame = d;
+    } else {
+      layersThisFrame = Math.min(16, Math.max(1, Math.floor(maxBytes / layerBytes)));
+    }
+
+    var temp = new Uint8Array(layerBytes * layersThisFrame);
+    var ti = 0;
+    var rowBytes = w * 4;
+    for (var z = b.z0; z < b.z0 + layersThisFrame; z++) {
+      for (var y = b.y0; y <= b.y1; y++) {
+        var srcBase = ((z * VH + y) * VW + b.x0) * 4;
+        temp.set(volData.subarray(srcBase, srcBase + rowBytes), ti);
+        ti += rowBytes;
+      }
+    }
+
+    gl.bindTexture(gl.TEXTURE_3D, volTex);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, b.x0, b.y0, b.z0, w, h, layersThisFrame, gl.RGBA, gl.UNSIGNED_BYTE, temp);
+
+    if (layersThisFrame < d) {
+      b.z0 += layersThisFrame;
+    } else {
+      dirtyBox = null;
+    }
+    return layersThisFrame * layerBytes;
+  }
+
+  /* ---------- Кадровый цикл: рисование + загрузка ---------- */
+  var strokeState = {
+    drawing: false,
+    view: null,
+    lastX: 0, lastY: 0,
+    newX: 0, newY: 0,
+    hasPending: false
+  };
+  var frameRaf = 0;
+
+  function scheduleFrame() {
+    if (!frameRaf) frameRaf = requestAnimationFrame(tickFrame);
+  }
+
+  function tickFrame() {
+    frameRaf = 0;
+    var voxelsPainted = 0, stampMs = 0, uploadMs = 0, uploadedBytes = 0;
+
+    if (strokeState.hasPending) {
+      var t0 = performance.now();
+      voxelsPainted = paintStrokeSegment(strokeState.view, strokeState.lastX, strokeState.lastY, strokeState.newX, strokeState.newY);
+      stampMs = performance.now() - t0;
+      strokeState.lastX = strokeState.newX;
+      strokeState.lastY = strokeState.newY;
+      strokeState.hasPending = false;
+    }
+
+    if (voxelsPainted > 0) {
+      renderAllViews();
+    }
+
+    if (dirtyBox) {
+      var tu0 = performance.now();
+      uploadedBytes = uploadDirtyBox();
+      uploadMs = performance.now() - tu0;
+      invalidate3D();
+    }
+
+    if (voxelsPainted > 0 || uploadedBytes > 0) {
+      var msg = 'vox: ' + voxelsPainted + ' stamp: ' + stampMs.toFixed(1) + 'ms upload: ' + uploadMs.toFixed(1) + 'ms (' + (uploadedBytes/(1024*1024)).toFixed(1) + 'MB)';
+      $('perfStats').textContent = msg;
+      if (voxelsPainted > 0 || uploadMs > 1) console.log('[frame] ' + msg);
+    }
+
+    if (strokeState.hasPending || dirtyBox) scheduleFrame();
+  }
+
+  /* ---------- Координаты ---------- */
+  function getCanvasPos(canvas, e) {
+    var r = canvas.getBoundingClientRect();
+    return [
+      (e.clientX - r.left) / r.width * canvas.width,
+      (e.clientY - r.top) / r.height * canvas.height
+    ];
+  }
+
+  /* ---------- Смена слоя ---------- */
+  function setSlice(v, newSlice) {
+    newSlice = clamp(Math.round(newSlice), 0, v.maxSlice);
+    if (newSlice === v.slice) return;
+    v.slice = newSlice;
+    updateSliceLabel(v);
+    var slider = $('slice-' + v.key);
+    if (slider) { slider.value = newSlice; paintRange(slider); }
+    renderView(v);
+  }
+
+  /* ---------- Рисование мышью (rAF-batched) ---------- */
+  var lastActiveView = null;
+
+  function initViewDrawing(v) {
+    v.canvas.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      v.canvas.setPointerCapture(e.pointerId);
+      v.canvas.focus();
+      lastActiveView = v;
+      var pos = getCanvasPos(v.canvas, e);
+      strokeState.drawing = true;
+      strokeState.view = v;
+      strokeState.lastX = pos[0];
+      strokeState.lastY = pos[1];
+      strokeState.hasPending = false;
+      // Первая точка ставится сразу для отзывчивости
+      var painted = stampBrush(v, pos[0], pos[1]);
+      if (painted > 0) renderView(v);
+      scheduleFrame();
+    });
+
+    v.canvas.addEventListener('pointermove', function (e) {
+      if (!strokeState.drawing) return;
+      e.preventDefault();
+      var pos = getCanvasPos(v.canvas, e);
+      strokeState.newX = pos[0];
+      strokeState.newY = pos[1];
+      strokeState.hasPending = true;
+      scheduleFrame();
+    });
+
+    function endStroke(e) {
+      if (!strokeState.drawing) return;
+      strokeState.drawing = false;
+      try { v.canvas.releasePointerCapture(e.pointerId); } catch (err) {}
+      if (strokeState.hasPending || dirtyBox) scheduleFrame();
+    }
+    v.canvas.addEventListener('pointerup', endStroke);
+    v.canvas.addEventListener('pointercancel', endStroke);
+    v.canvas.addEventListener('pointerleave', function (e) { if (strokeState.drawing) endStroke(e); });
+
+    v.canvas.addEventListener('wheel', function (e) {
+      e.preventDefault();
+      var delta = e.deltaY > 0 ? 1 : -1;
+      if (e.shiftKey) delta *= 4;
+      setSlice(v, v.slice + delta);
+    }, { passive: false });
+
+    v.canvas.addEventListener('keydown', function (e) {
+      var d = 0;
+      if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') d = -1;
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowRight') d = 1;
+      else if (e.key === 'PageUp') d = -5;
+      else if (e.key === 'PageDown') d = 5;
+      else if (e.key === 'Home') { setSlice(v, 0); e.preventDefault(); return; }
+      else if (e.key === 'End') { setSlice(v, v.maxSlice); e.preventDefault(); return; }
+      else return;
+      e.preventDefault();
+      setSlice(v, v.slice + d);
+    });
+  }
+
+  for (var kk in views) initViewDrawing(views[kk]);
+
+  /* ---------- Кнопки и слайдеры слоёв ---------- */
+  document.querySelectorAll('.slice-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var view = views[btn.dataset.view];
+      setSlice(view, view.slice + (+btn.dataset.dir));
+    });
+  });
+  document.querySelectorAll('input[id^="slice-"]').forEach(function (slider) {
+    slider.addEventListener('input', function () {
+      var view = views[slider.dataset.view];
+      var val = +slider.value;
+      if (val === view.slice) return;
+      view.slice = val;
+      updateSliceLabel(view);
+      renderView(view);
+      paintRange(slider);
+    });
+  });
+
+  /* ---------- Очистка ---------- */
+  function clearSliceView(v) {
+    var slice = v.slice;
+    if (v.key === 'frontal') {
+      var base = slice * VW * VH * 4;
+      volData.fill(0, base, base + VW * VH * 4);
+      expandDirty(0, 0, slice, VW - 1, VH - 1, slice);
+    } else if (v.key === 'sagittal') {
+      for (var y = 0; y < VH; y++) {
+        for (var z = 0; z < VD; z++) {
+          var vi = ((z * VH + y) * VW + slice) * 4;
+          volData[vi] = volData[vi+1] = volData[vi+2] = volData[vi+3] = 0;
+        }
+      }
+      expandDirty(slice, 0, 0, slice, VH - 1, VD - 1);
+    } else {
+      for (var z2 = 0; z2 < VD; z2++) {
+        for (var x = 0; x < VW; x++) {
+          var vi2 = ((z2 * VH + slice) * VW + x) * 4;
+          volData[vi2] = volData[vi2+1] = volData[vi2+2] = volData[vi2+3] = 0;
+        }
+      }
+      expandDirty(0, slice, 0, VW - 1, slice, VD - 1);
+    }
+    renderAllViews();
+    scheduleFrame();
+  }
+
+  function clearAll() {
+    volData.fill(0);
+    anyData = false;
+    gl.bindTexture(gl.TEXTURE_3D, volTex);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, VW, VH, VD, gl.RGBA, gl.UNSIGNED_BYTE, volData);
+    dirtyBox = null;
+    renderAllViews();
+    invalidate3D();
+  }
+
+  /* ---------- 3D-просмотр ---------- */
+  var cam = { yaw: 0.55, pitch: 0.2, zoom: 0.88, roll: 0, fov: 0.6 };
+  var camTween = null;
+  var renderMode = 0;
+  var threshold = 0.35;
+  var density = 1.0;
+
+  function dims() { return [0.5, 0.5, 0.5]; }
+
+  var raf3D = 0, dirty3D = true;
+  function invalidate3D() {
+    dirty3D = true;
+    if (!raf3D) raf3D = requestAnimationFrame(tick3D);
+  }
+
+  function render3D() {
+    if (!gl) return;
+    var W = glCanvas.width, H = glCanvas.height;
+    if (W < 2 || H < 2) return;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0.010, 0.012, 0.017, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    gl.useProgram(prog);
+    gl.bindVertexArray(vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D, volTex);
+    gl.uniform1i(U.uVol, 0);
+
+    var Hd = dims();
+    var r = Math.hypot(Hd[0], Hd[1], Hd[2]);
+    var tanY = Math.tan(cam.fov / 2), sinY = tanY / Math.hypot(1, tanY);
+    var tanX = tanY * (W / H), sinX = tanX / Math.hypot(1, tanX);
+    var dist = r / Math.min(sinX, sinY) * cam.zoom;
+    var cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    var eye = [dist * cp * Math.sin(cam.yaw), dist * sp, dist * cp * Math.cos(cam.yaw)];
+    var fwd = norm([-eye[0], -eye[1], -eye[2]]);
+    var right0 = norm(cross(fwd, [0, 1, 0]));
+    var up0 = cross(right0, fwd);
+    var cr = Math.cos(cam.roll), sr = Math.sin(cam.roll);
+    var right = [right0[0]*cr + up0[0]*sr, right0[1]*cr + up0[1]*sr, right0[2]*cr + up0[2]*sr];
+    var up = [up0[0]*cr - right0[0]*sr, up0[1]*cr - right0[1]*sr, up0[2]*cr - right0[2]*sr];
+
+    gl.uniform3fv(U.uEye, eye);
+    gl.uniform3fv(U.uRight, right);
+    gl.uniform3fv(U.uUp, up);
+    gl.uniform3fv(U.uFwd, fwd);
+    gl.uniform3fv(U.uH, Hd);
+    gl.uniform1f(U.uTanH, tanY);
+    gl.uniform1i(U.uMode, renderMode);
+    gl.uniform1f(U.uThreshold, threshold);
+    gl.uniform1f(U.uDensity, density);
+    gl.uniform1f(U.uDim, Math.max(VW, Math.max(VH, VD)));
+    gl.uniform2f(U.uRes, W, H);
+    gl.uniform2f(U.uOrigin, 0, 0);
+
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function tick3D(now) {
+    raf3D = 0;
+    var live = false;
+    if (camTween) {
+      var k = Math.min(1, (now - camTween.t0) / camTween.dur);
+      var e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+      cam.yaw = camTween.from.yaw + (camTween.to.yaw - camTween.from.yaw) * e;
+      cam.pitch = camTween.from.pitch + (camTween.to.pitch - camTween.from.pitch) * e;
+      cam.zoom = camTween.from.zoom + (camTween.to.zoom - camTween.from.zoom) * e;
+      cam.roll = camTween.from.roll + (camTween.to.roll - camTween.from.roll) * e;
+      if (k >= 1) camTween = null;
+      dirty3D = true; live = true;
+    }
+    if (dirty3D) { render3D(); dirty3D = false; }
+    if (live) raf3D = requestAnimationFrame(tick3D);
+  }
+
+  function resize3D() {
+    var r = $('vp3dBody').getBoundingClientRect();
+    var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    var w = Math.max(2, Math.round(r.width * dpr));
+    var h = Math.max(2, Math.round(r.height * dpr));
+    if (glCanvas.width !== w || glCanvas.height !== h) {
+      glCanvas.width = w;
+      glCanvas.height = h;
+      invalidate3D();
+    }
+  }
+
+  function onResize() { resize3D(); layoutAll(); }
+  if (window.ResizeObserver) {
+    new ResizeObserver(onResize).observe($('vp3dBody'));
+    ['frontalBody','sagittalBody','axialBody'].forEach(function (id) {
+      new ResizeObserver(layoutAll).observe($(id));
+    });
+  } else {
+    window.addEventListener('resize', onResize);
+  }
+
+  /* ---------- Камера ---------- */
+  var ptrs = new Map(), pinchD = 0;
+  function pdist() {
+    var p = Array.from(ptrs.values());
+    return Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+  }
+  function zoomBy(f) { cam.zoom = clamp(cam.zoom * f, 0.05, 3); camTween = null; invalidate3D(); }
+
+  glCanvas.addEventListener('pointerdown', function (e) {
+    glCanvas.setPointerCapture(e.pointerId);
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    camTween = null;
+    if (ptrs.size === 2) pinchD = pdist();
+  });
+  glCanvas.addEventListener('pointermove', function (e) {
+    var p = ptrs.get(e.pointerId);
+    if (!p) return;
+    if (ptrs.size === 1) {
+      cam.yaw -= (e.clientX - p.x) * 0.008;
+      cam.pitch += (e.clientY - p.y) * 0.008;
+      cam.pitch = clamp(cam.pitch, -1.45, 1.45);
+      p.x = e.clientX; p.y = e.clientY;
+    } else if (ptrs.size === 2) {
+      p.x = e.clientX; p.y = e.clientY;
+      var d = pdist();
+      if (pinchD > 0 && d > 0) zoomBy(pinchD / d);
+      pinchD = d;
+    }
+    invalidate3D();
+  });
+  function endPtr(e) { ptrs.delete(e.pointerId); pinchD = 0; }
+  glCanvas.addEventListener('pointerup', endPtr);
+  glCanvas.addEventListener('pointercancel', endPtr);
+  glCanvas.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    zoomBy(Math.exp(e.deltaY * 0.0012));
+  }, { passive: false });
+  glCanvas.addEventListener('dblclick', function () {
+    tweenCam({ yaw: 0.55, pitch: 0.2, zoom: 0.88, roll: 0 });
+  });
+
+  function tweenCam(to) {
+    camTween = {
+      from: { yaw: cam.yaw, pitch: cam.pitch, zoom: cam.zoom, roll: cam.roll },
+      to: {
+        yaw: to.yaw == null ? cam.yaw : to.yaw,
+        pitch: to.pitch == null ? cam.pitch : to.pitch,
+        zoom: to.zoom == null ? cam.zoom : to.zoom,
+        roll: to.roll == null ? cam.roll : to.roll
+      },
+      t0: performance.now(), dur: 650
+    };
+    invalidate3D();
+  }
+
+  document.querySelectorAll('#camPresets button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var name = b.dataset.cam;
+      var to;
+      if (name === 'front') to = { yaw: 0, pitch: 0.04, zoom: 0.88 };
+      else if (name === 'side') to = { yaw: Math.PI / 2, pitch: 0.04, zoom: 0.88 };
+      else if (name === 'top') to = { yaw: 0, pitch: 1.4, zoom: 0.88 };
+      else to = { yaw: 0.55, pitch: 0.2, zoom: 0.88 };
+      tweenCam(to);
+    });
+  });
+
+  /* ---------- Панель: инструмент ---------- */
+  document.querySelectorAll('#toolSeg button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      tool = b.dataset.tool;
+      document.querySelectorAll('#toolSeg button').forEach(function (x) {
+        x.setAttribute('aria-pressed', String(x === b));
+      });
+    });
+  });
+
+  $('color').addEventListener('input', function (e) {
+    brushColor = e.target.value;
+    brushColorRGB = parseHex(brushColor);
+  });
+
+  /* ---------- Кисть: ширина / глубина / предупреждение ---------- */
+  function updateBrushWarn() {
+    $('brushWarn').hidden = (brushWidth * brushDepth <= 400);
+  }
+
+  $('brushW').addEventListener('input', function () {
+    brushWidth = +this.value;
+    $('brushWVal').textContent = brushWidth;
+    paintRange(this);
+    if (brushLinked) {
+      brushDepth = brushWidth;
+      $('brushD').value = brushDepth;
+      $('brushDVal').textContent = brushDepth;
+      paintRange($('brushD'));
+    }
+    updateBrushWarn();
+  });
+  paintRange($('brushW'));
+
+  $('brushD').addEventListener('input', function () {
+    brushDepth = +this.value;
+    $('brushDVal').textContent = brushDepth;
+    paintRange(this);
+    brushLinked = false;
+    $('brushLink').checked = false;
+    updateBrushWarn();
+  });
+  paintRange($('brushD'));
+
+  $('brushLink').addEventListener('change', function () {
+    brushLinked = this.checked;
+    if (brushLinked) {
+      brushDepth = brushWidth;
+      $('brushD').value = brushDepth;
+      $('brushDVal').textContent = brushDepth;
+      paintRange($('brushD'));
+      updateBrushWarn();
+    }
+  });
+
+  document.querySelectorAll('#brushShapeSeg button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      brushShape = +b.dataset.shape;
+      document.querySelectorAll('#brushShapeSeg button').forEach(function (x) {
+        x.setAttribute('aria-pressed', String(x === b));
+      });
+    });
+  });
+
+  /* ---------- Режим 3D ---------- */
+  document.querySelectorAll('#renderSeg button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      renderMode = +b.dataset.mode;
+      document.querySelectorAll('#renderSeg button').forEach(function (x) {
+        x.setAttribute('aria-pressed', String(x === b));
+      });
+      invalidate3D();
+    });
+  });
+  $('threshold').addEventListener('input', function () {
+    threshold = +this.value / 100;
+    $('threshVal').textContent = this.value + '%';
+    paintRange(this);
+    invalidate3D();
+  });
+  paintRange($('threshold'));
+  $('density').addEventListener('input', function () {
+    density = +this.value / 10;
+    $('densVal').textContent = density.toFixed(1);
+    paintRange(this);
+    invalidate3D();
+  });
+  paintRange($('density'));
+
+  $('clearSlice').addEventListener('click', function () {
+    if (lastActiveView) clearSliceView(lastActiveView);
+  });
+  $('clearAll').addEventListener('click', function () {
+    if (anyData && !confirm('Очистить весь объём?')) return;
+    clearAll();
+  });
+
+  /* ---------- Разрешение ---------- */
+  function fmtMB(bytes) {
+    return '~' + (bytes / (1024 * 1024)).toFixed(1).replace('.', ',') + ' МБ';
+  }
+  function updateResMemory() {
+    var n = +$('resN').value;
+    var bytes = n * n * n * 4;
+    var el = $('resMemory');
+    el.textContent = fmtMB(bytes) + ' · ' + n + ' × ' + n + ' × ' + n;
+    el.className = 'hint ' + (bytes > MEM_LIMIT_BYTES ? 'mem-warn' : 'mem-ok');
+  }
+
+  var elN = $('resN');
+  elN.max = Math.min(+elN.max, MAX_RES);
+  elN.addEventListener('input', function () {
+    $('resNVal').textContent = elN.value;
+    paintRange(this);
+    updateResMemory();
+    $('resPreset').value = '';
+  });
+  paintRange(elN);
+  updateResMemory();
+
+  $('resPreset').addEventListener('change', function () {
+    var key = this.value;
+    if (!key) return;
+    var p = RES_PRESETS[key];
+    if (!p) return;
+    elN.value = p.N;
+    $('resNVal').textContent = p.N;
+    paintRange(elN);
+    updateResMemory();
+    applyResolution();
+  });
+
+  function applyResolution() {
+    var newN = clamp(Math.round(+elN.value / 8) * 8, 32, MAX_RES);
+    if (newN === VW) return;
+
+    var bytes = newN * newN * newN * 4;
+    if (bytes > MEM_LIMIT_BYTES) {
+      alert('Слишком большой объём: ' + fmtMB(bytes) + '. Уменьшите разрешение.');
+      return;
+    }
+    if (anyData && !confirm('Изменение разрешения очистит объём. Продолжить?')) return;
+
+    VW = newN; VH = newN; VD = newN;
+
+    try {
+      allocVolume();
+    } catch (err) {
+      console.error(err);
+      alert('Не удалось выделить текстуру такого размера. Уменьшите разрешение.');
+      return;
+    }
+
+    dirtyBox = null;
+    strokeState.drawing = false;
+    strokeState.hasPending = false;
+
+    for (var key in views) {
+      var v = views[key];
+      if (key === 'frontal')      v.slice = Math.floor(VD / 2);
+      else if (key === 'sagittal') v.slice = Math.floor(VW / 2);
+      else                         v.slice = Math.floor(VH / 2);
+      setupViewDimensions(v);
+    }
+
+    $('volInfo').textContent = VW + ' × ' + VH + ' × ' + VD;
+    renderAllViews();
+    layoutAll();
+    invalidate3D();
+  }
+  $('applyRes').addEventListener('click', applyResolution);
+
+  /* ---------- Старт ---------- */
+  allocVolume();
+
+  views.frontal.slice = Math.floor(VD / 2);
+  views.sagittal.slice = Math.floor(VW / 2);
+  views.axial.slice = Math.floor(VH / 2);
+  for (var k3 in views) setupViewDimensions(views[k3]);
+
+  $('volInfo').textContent = VW + ' × ' + VH + ' × ' + VD;
+  elN.value = VW;
+  $('resNVal').textContent = VW;
+  paintRange(elN);
+  updateResMemory();
+  $('resPreset').value = 'standard';
+
+  updateBrushWarn();
+  renderAllViews();
+  resize3D();
+  layoutAll();
+  invalidate3D();
+
+})();
+</script>
+</body>
+</html>
