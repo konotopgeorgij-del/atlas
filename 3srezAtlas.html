@@ -580,7 +580,9 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
           <option value="15">15 с</option>
         </select>
       </div>
-      <p class="hint">Скриншот — PNG текущего кадра 3D (полное разрешение) или лист трёх срезов. Облёт — WebM: камера делает полный оборот за выбранное время, файл скачается сам. Срезы при записи лучше не крутить мышью — запишется как есть.</p>
+      <div class="field"><div class="top"><span>Битрейт видео</span><span id="recBpsVal">14 Мбит/с</span></div>
+        <input type="range" id="recBps" min="4" max="60" step="2" value="14" aria-label="Битрейт записи видео, мегабит в секунду"></div>
+      <p class="hint">Скриншот — PNG текущего кадра 3D (полное разрешение) или лист трёх срезов. Облёт — WebM: камера делает полный оборот за выбранное время, файл скачается сам. Больше битрейт — чётче деталь, но крупнее файл (~1 МБ на секунду записи на каждые 8 Мбит/с). Срезы при записи лучше не крутить мышью — запишется как есть.</p>
     </div>
 
     <p class="hint">
@@ -2516,6 +2518,18 @@ void main(){
   });
   // WebM-облёт: MediaRecorder пишет канву 3D, камера делает полный оборот
   var recState = { rec: null, raf: 0, t0: 0, yaw0: 0, dur: 8000 };
+  // Битрейт записи: ползунок + localStorage
+  (function () {
+    var el = $('recBps'), REC_BPS_KEY = '3srez.recBps';
+    try { var v = +localStorage.getItem(REC_BPS_KEY); if (v >= 4 && v <= 60) el.value = v; } catch (err) {}
+    $('recBpsVal').textContent = el.value + ' Мбит/с';
+    paintRange(el);
+    el.addEventListener('input', function () {
+      $('recBpsVal').textContent = el.value + ' Мбит/с';
+      paintRange(el);
+      try { localStorage.setItem(REC_BPS_KEY, el.value); } catch (err) {}
+    });
+  })();
   $('rec3d').addEventListener('click', function () {
     if (recState.rec) { recState.rec.stop(); return; } // повторный клик — досрочно стоп
     if (!gl) { alert('WebGL недоступен.'); return; }
@@ -2529,7 +2543,10 @@ void main(){
     ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].forEach(function (mm) {
       if (!mime) { try { if (MediaRecorder.isTypeSupported(mm)) mime = mm; } catch (e) {} }
     });
-    try { recState.rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+    // Битрейт: задаётся ползунком (дефолт Chrome ~1–2 Мбит/с «мылит» детальный рендер).
+    // Высокий битрейт не влияет на FPS рендера (кодировщик в отдельных потоках), только на размер файла.
+    var bps = Math.max(1, +$('recBps').value || 14) * 1e6;
+    try { recState.rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: bps } : { videoBitsPerSecond: bps }); }
     catch (err) { alert('MediaRecorder не запустился: ' + (err && err.message || err)); return; }
     var chunks = [];
     recState.rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
@@ -2542,6 +2559,8 @@ void main(){
       if (b.size) { downloadBlob(b, stampName('3srez_orbit', 'webm')); console.log('[rec] WebM: ' + b.size + ' байт'); }
       else alert('Запись пуста — попробуйте ещё раз.');
     };
+    // начать с полноразмерного кадра: выходим из чернового режима, если он активен
+    if (draft3D) { draft3D = false; resize3D(); }
     recState.yaw0 = cam.yaw;
     recState.t0 = performance.now();
     recState.dur = dur;
