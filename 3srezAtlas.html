@@ -554,7 +554,7 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
         <button type="button" data-mode="1" aria-pressed="false">Объём (туман)</button>
       </div>
       <div class="seg" id="perfSeg" role="group" aria-label="Режим производительности 3D">
-        <button type="button" id="perfBtn" aria-pressed="false" title="Черновые кадры (половина разрешения) при вращении/зуме — полный кадр после паузы. Выключено = всегда полное разрешение.">Производительность</button>
+        <button type="button" id="perfBtn" aria-pressed="false" title="Черновые кадры (половина разрешения) при вращении/зуме, onion skin при прокрутке слоёв откладывается до паузы. Выключено = всегда полное разрешение и живой onion.">Производительность</button>
       </div>
       <div class="field"><div class="top"><span>Плотность</span><span id="densVal">1.0</span></div>
         <input type="range" id="density" min="1" max="30" value="10" aria-label="Плотность тумана"></div>
@@ -1350,7 +1350,7 @@ void main(){
   }
   function renderView(v) {
     v.ctx.putImageData(getSliceImageData(v), 0, 0);
-    if (onionSkin.enabled) drawOnionSkin(v);
+    if (onionSkin.enabled && !v.onionLazy) drawOnionSkin(v);
     drawViewOverlay(v);
   }
 
@@ -1920,6 +1920,30 @@ void main(){
     if (!list) return;
     for (var i = 0; i < list.length; i++) renderView(list[i]);
   }
+
+  // Onion lazy-render (только в режиме производительности): при прокрутке слоёв
+  // силуэты соседних срезов не строятся и не рисуются — срез отдаётся сразу,
+  // а onion дорисовывается через ONION_LAZY_MS после остановки прокрутки.
+  // Вне режима производительности onion рисуется в реальном времени, как раньше.
+  var ONION_LAZY_MS = 150;
+  var onionLazyTimers = {};
+  function setOnionLazy(v) {
+    if (!perfMode || !onionSkin.enabled) return;
+    v.onionLazy = true;
+    if (onionLazyTimers[v.key]) clearTimeout(onionLazyTimers[v.key]);
+    onionLazyTimers[v.key] = setTimeout(function () {
+      onionLazyTimers[v.key] = 0;
+      v.onionLazy = false;
+      scheduleSliceRender(v); // перерисовать уже с onion
+    }, ONION_LAZY_MS);
+  }
+  function clearOnionLazy() {
+    for (var k in onionLazyTimers) {
+      if (onionLazyTimers[k]) clearTimeout(onionLazyTimers[k]);
+      onionLazyTimers[k] = 0;
+    }
+    for (var k2 in views) if (views[k2]) views[k2].onionLazy = false;
+  }
   function setSlice(v, newSlice) {
     newSlice = clamp(Math.round(newSlice), 0, v.maxSlice);
     if (newSlice === v.slice) return;
@@ -1928,6 +1952,7 @@ void main(){
     var slider = $('slice-' + v.key);
     if (slider) { slider.value = newSlice; paintRange(slider); }
     scheduleSliceRender(v);
+    setOnionLazy(v); // режим производительности: onion догонит после паузы
     scheduleAutosave(); // Ф3: положение срезов сохраняем
   }
 
@@ -2176,13 +2201,8 @@ void main(){
   });
   document.querySelectorAll('input[id^="slice-"]').forEach(function (slider) {
     slider.addEventListener('input', function () {
-      var view = views[slider.dataset.view];
-      var val = +slider.value;
-      if (val === view.slice) return;
-      view.slice = val;
-      updateSliceLabel(view);
-      scheduleSliceRender(view); // Перф: как setSlice — один рендер на кадр, не на событие
-      paintRange(slider);
+      // через setSlice: батчинг рендера + onion lazy-render в режиме производительности
+      setSlice(views[slider.dataset.view], +slider.value);
     });
   });
 
@@ -2365,6 +2385,11 @@ void main(){
       draft3D = false;
       resize3D();
       dirty3D = true;
+    }
+    // выключили режим — onion больше не ленивый, дорисовать всё сразу
+    if (!perfMode && onionSkin.enabled) {
+      clearOnionLazy();
+      renderAllViews();
     }
   }
   $('perfBtn').addEventListener('click', togglePerf);
