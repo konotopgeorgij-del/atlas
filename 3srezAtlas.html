@@ -4436,6 +4436,62 @@ void main(){
     return true;
   }
 
+  // Трубка по кластеру: путь — центроиды сегментов вдоль главной оси PCA,
+  // радиус на точку — поперечный RMS (минус осевой разброс). Принимается,
+  // если трубка покрывает кластер (иначе вызывающий продолжит эллипсоидное
+  // ветвление — так ветвящиеся сосуды распадаются на трубки по веткам).
+  function sceneTryTube(idx, mat, cx, cy, cz, vecs, tmin0, tmax0, n, out, N) {
+    if (out.length >= SCENE_MAX_EXPORT) return false;
+    var ax = vecs[0], i, g, z, rem, y, x;
+    var L0 = tmax0 - tmin0;
+    var K = Math.max(3, Math.min(48, Math.round(L0 / 5)));
+    var w = L0 / K;
+    var cnt = new Float64Array(K), sx = new Float64Array(K), sy = new Float64Array(K), sz = new Float64Array(K);
+    var st = new Float64Array(K), st2 = new Float64Array(K), sd2 = new Float64Array(K);
+    for (i = 0; i < n; i++) {
+      g = idx[i]; z = (g / (N * N)) | 0; rem = g - z * N * N; y = (rem / N) | 0; x = rem - y * N;
+      var px = x - cx, py = y - cy, pz = z - cz;
+      var t = ax[0] * px + ax[1] * py + ax[2] * pz;
+      var s = Math.floor((t - tmin0) / w);
+      if (s < 0) s = 0; else if (s >= K) s = K - 1;
+      cnt[s]++; sx[s] += x; sy[s] += y; sz[s] += z; st[s] += t; st2[s] += t * t;
+      sd2[s] += px * px + py * py + pz * pz;
+    }
+    var mx = new Float64Array(K), my = new Float64Array(K), mz = new Float64Array(K), rr = new Float64Array(K);
+    for (var s2 = 0; s2 < K; s2++) {
+      if (!cnt[s2]) return false; // разрыв вдоль оси — это не трубка
+      mx[s2] = sx[s2] / cnt[s2]; my[s2] = sy[s2] / cnt[s2]; mz[s2] = sz[s2] / cnt[s2];
+      var mt = st[s2] / cnt[s2];
+      // mean|p-c|² = mean(t²) + mean(ρ²) → поперечный RMS:
+      var rho2 = sd2[s2] / cnt[s2] - st2[s2] / cnt[s2];
+      var r = Math.sqrt(Math.max(0.25, rho2));
+      if (r > 7) return false; // толстый блоб — не сосуд, пусть будет эллипсоидом
+      rr[s2] = r;
+    }
+    // проверка покрытия: перпендикулярное расстояние до центра своего сегмента
+    var covered = 0;
+    for (i = 0; i < n; i++) {
+      g = idx[i]; z = (g / (N * N)) | 0; rem = g - z * N * N; y = (rem / N) | 0; x = rem - y * N;
+      var s3 = Math.floor((ax[0] * (x - cx) + ax[1] * (y - cy) + ax[2] * (z - cz) - tmin0) / w);
+      if (s3 < 0) s3 = 0; else if (s3 >= K) s3 = K - 1;
+      var dx = x - mx[s3], dy = y - my[s3], dz = z - mz[s3];
+      var tc = ax[0] * dx + ax[1] * dy + ax[2] * dz;
+      var rho = dx * dx + dy * dy + dz * dz - tc * tc;
+      var lim = rr[s3] + 1.2;
+      if (rho <= lim * lim) covered++;
+    }
+    if (covered / n < 0.72) return false;
+    var obj = { op: 'tube', mat: mat, path: [], r: [], smooth: false, vox: n };
+    for (var s4 = 0; s4 < K; s4++) {
+      obj.path.push([+mx[s4].toFixed(1), +my[s4].toFixed(1), +mz[s4].toFixed(1)]);
+      // чистый RMS диска = R/√2, но на изгибах ρ до ЛИНИИ включает кривизну —
+      // эмпирически это компенсирует √2, поэтому пишем RMS как есть (round-trip 104%)
+      obj.r.push(+Math.max(0.5, rr[s4]).toFixed(2));
+    }
+    out.push(obj);
+    return true;
+  }
+
   // Рекурсивная аппроксимация кластера: эллипсоид по ковариации; если
   // кластер в него плохо ложится (полая оболочка, трубка) — делим по главной
   // оси на 2/4 части и повторяем, пока части не станут «эллипсоидальными»
@@ -4491,6 +4547,10 @@ void main(){
     }
     var Ve = 4.18879 * rad[0] * rad[1] * rad[2];
     var ratio = Ve / n;
+    // вытянутый тонкий кластер (сосуд, проток) — пробуем трубку раньше эллипсоида
+    if (n >= 24 && rad[0] >= 3 * rad[1] && rad[1] <= 6 && (tmax[0] - tmin[0]) >= 12) {
+      if (sceneTryTube(idx, mat, cx, cy, cz, vecs, tmin[0], tmax[0], n, out, N)) return;
+    }
     if (depth >= 8 || n <= 10 || (inside / n >= 0.78 && ratio <= 2.4)) {
       sceneEmitEllipsoid(out, mat, cx, cy, cz, rad, vecs, n, N);
       return;
@@ -4527,9 +4587,11 @@ void main(){
   // JSON заметно толстеет). Это приемлемо: экспорт — вспомогательный путь для
   // обмена с ИИ и тестов формата, основное — импорт сцен от ИИ. Если когда-нибудь
   // понадобится точный round-trip — хранить воксели/меш, а не примитивы.
-  function exportSceneFile() {
-    try {
-      if (!anyData) { alert('Объём пуст — экспортировать нечего.'); return; }
+  // Сборка сцены 3srez-scene из текущего объёма. Отделена от скачивания,
+  // чтобы тесты могли прогнать round-trip без файловых диалогов.
+  function buildSceneExport() {
+    if (!anyData) return null;
+    {
       var N = VW;
       var visited = new Uint8Array(volLabels.length);
       var queue = new Int32Array(volLabels.length);
@@ -4556,7 +4618,7 @@ void main(){
         totalVox += comp.length;
         sceneFitCluster(Array.prototype.slice.call(comp), lab, 0, objects, N);
       }
-      if (!objects.length) { alert('Не удалось выделить объекты для экспорта.'); return; }
+      if (!objects.length) return null;
       var truncated = objects.length >= SCENE_MAX_EXPORT;
       var scene = {
         format: '3srez-scene', version: 1, N: N, approx: true,
@@ -4566,17 +4628,29 @@ void main(){
           if (m.parent) pe.parent = m.parent;
           return pe;
         }),
-        note: 'Аппроксимация: связные компоненты рекурсивно разбиты на части, каждая заменена эллипсоидом ' +
-              '(vox — вокселей в части). Координаты — воксели куба N³, index=(z*N+y)*N+x. Повторный импорт приблизителен.'
+        note: 'Аппроксимация: связные компоненты заменены эллипсоидами; вытянутые тонкие структуры ' +
+              '(сосуды, протоки) — трубками (path + радиус на точку). vox — вокселей в части. ' +
+              'Координаты — воксели куба N³, index=(z*N+y)*N+x. Повторный импорт приблизителен.'
       };
-      var json = JSON.stringify(scene, null, 2);
+      return { scene: scene, truncated: truncated, totalVox: totalVox };
+    }
+  }
+  function exportSceneFile() {
+    try {
+      var built = buildSceneExport();
+      if (!built) { alert('Объём пуст — экспортировать нечего.'); return; }
+      var scene = built.scene;
+      var truncated = built.truncated;
+      // Числовые массивы (path, r, c, rot) — в одну строку: pretty-print иначе
+      // кладёт каждое число на свою строку и раздувает файл на ~50%.
+      var json = JSON.stringify(scene, null, 2).replace(/\[[\s\d.,\-]*\]/g, function (m) { return m.replace(/\s+/g, ''); });
       var blob = new Blob([json], { type: 'application/json' });
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = '3srez-scene-' + new Date().toISOString().slice(0, 10) + '.json';
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
-      console.log('[scene] экспортирована:', a.download, 'объектов=' + objects.length, 'вокселей≈' + totalVox);
+      console.log('[scene] экспортирована:', a.download, 'объектов=' + scene.objects.length, 'вокселей≈' + built.totalVox);
       if (truncated) alert('Достигнут лимит ' + SCENE_MAX_EXPORT + ' объектов — экспорт неполный.');
     } catch (err) {
       console.error('[scene] ошибка экспорта', err);
